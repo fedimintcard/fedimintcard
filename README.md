@@ -25,7 +25,7 @@ Fedimint Card is experimental software. Put on a card only what you can afford t
 
 ## Developer libraries
 
-Use the [Card 4.x developer guide](sdks/README.md) for TypeScript, React Native NFC, Rust and Dart/Flutter. It includes a first card read and a paired wallet payment example.
+Find the five SDK repositories and install commands on the [Developers page](https://fedimintcard.org/developers#sdks). The [Card 4.x developer guide](sdks/README.md) shows how to read a card and connect a checkout to a paired till.
 
 ## Layout
 

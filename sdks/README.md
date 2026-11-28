@@ -2,19 +2,19 @@
 
 Use a reader to inspect a Card 4.x during one tap. Use the paired till when a merchant needs an accepted sale, a Lightning top-up, or the balance the federation recognizes. The till must use a compatible Card 4.0 registry and the same federation and mint as the card.
 
-| Developing for | Package | First operation |
-| --- | --- | --- |
-| TypeScript | [fedimintcard](typescript) | Supply an ISO 7816 transport and read a card. The same package includes the paired till client. |
-| React Native for iPhone or Android | [fedimintcard-react-native](react-native) with the TypeScript reader | Open an NFC session from a button and read the card while the phone holds it. |
-| Rust | [fedimintcard](rust) | Give the reader a transport or use the USB PC/SC example. |
-| Dart | [fedimintcard](dart) | Read a card through an injected transport and use the paired till client in a standalone Dart project. |
-| Flutter on iPhone or Android | [fedimintcard_flutter](flutter) with the Dart reader | Open a foreground NFC session and read a card. |
+| Developing for | Package | Source | First operation |
+| --- | --- | --- | --- |
+| TypeScript | [fedimintcard](https://www.npmjs.com/package/fedimintcard) | [GitHub](https://github.com/fedimintcard/typescript-sdk) | Supply an ISO 7816 transport and read a card. The same package includes the paired till client. |
+| React Native for iPhone or Android | [fedimintcard-react-native](https://www.npmjs.com/package/fedimintcard-react-native) with the TypeScript reader | [GitHub](https://github.com/fedimintcard/react-native-sdk) | Open an NFC session from a button and read the card while the phone holds it. |
+| Rust | [fedimintcard](https://crates.io/crates/fedimintcard) | [GitHub](https://github.com/fedimintcard/rust-sdk) | Give the reader a transport or use the USB PC/SC example. |
+| Dart | [fedimintcard](https://pub.dev/packages/fedimintcard) | [GitHub](https://github.com/fedimintcard/dart-sdk) | Read a card through an injected transport and use the paired till client in a standalone Dart project. |
+| Flutter on iPhone or Android | [fedimintcard_flutter](https://pub.dev/packages/fedimintcard_flutter) with the Dart reader | [GitHub](https://github.com/fedimintcard/flutter-sdk) | Open a foreground NFC session and read a card. |
 
-Each package directory contains its install instructions, platform requirements and a first read. These examples target SDK version 0.1.0 and the Card 4.x wire protocol.
+Each SDK repository contains its install instructions, platform requirements and a first read. These examples target SDK version 0.1.0 and the Card 4.x wire protocol.
 
 ## First tap in a React Native app
 
-Configure NFC as described in the [React Native setup](react-native/README.md), then call this function from a button. A connected card supplies the version, the notes it currently holds and its pending change. Amounts are whole millisatoshis; 1,000 millisatoshis make one satoshi. Keep the amounts as integers.
+Configure NFC as described in the [React Native setup](https://github.com/fedimintcard/react-native-sdk#readme), then call this function from a button. A connected card supplies the version, the notes it currently holds and its pending change. Amounts are whole millisatoshis; 1,000 millisatoshis make one satoshi. Keep the amounts as integers.
 
 ```ts
 import { withFedimintCard } from 'fedimintcard-react-native';
@@ -35,7 +35,7 @@ A card read is a snapshot. Display pending change separately. The issuer signatu
 
 ## Build a paired checkout
 
-Scan the QR supplied by a till with an HTTPS address. Keep the pairing secret in the platform's protected storage. Select a transport that enforces TLS and refuses redirects before forwarding credentials. The TypeScript client uses the Fetch API’s redirect-error mode. For React Native, supply a fetch adapter that refuses redirects and load a complete WHATWG URL implementation as described in the [mobile setup](react-native/README.md).
+Scan the QR supplied by a till with an HTTPS address. Keep the pairing secret in the platform's protected storage. Select a transport that enforces TLS and refuses redirects before forwarding credentials. The TypeScript client uses the Fetch API’s redirect-error mode. For React Native, supply a fetch adapter that refuses redirects and load a complete WHATWG URL implementation as described in the [mobile setup](https://github.com/fedimintcard/react-native-sdk#readme).
 
 For a card operation the host app holds the tapped card, opens an authenticated card link to the **same till** and passes the ID from its ready message. End the link and the NFC session after the operation. The SDK provides the HTTP requests; for the foreground session use the [shipped iPhone card link](../ios-pos/FedimintCardPOS/CardLink.swift) and [card-link protocol](../docs/POS-LINK.md). An ISO 7816 response or a card's short ID cannot be substituted for a link ID.
 
