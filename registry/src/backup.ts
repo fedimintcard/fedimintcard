@@ -20,7 +20,7 @@
 import * as age from 'age-encryption';
 
 export const SNAPSHOT_VERSION = 1;
-/** A backup older than this reads as stale; the alarm runs every 24 hours. */
+/** A backup older than this reads as stale; also allows time for a failed alarm to retry. */
 export const STALE_AFTER_MS = 26 * 60 * 60 * 1000;
 
 export const SNAPSHOT_TABLES = [
@@ -67,11 +67,13 @@ export async function decrypt(armored: string, identity: string): Promise<Snapsh
   return JSON.parse(await d.decrypt(age.armor.decode(armored), 'text')) as Snapshot;
 }
 
-/** The next 03:17 UTC after `now`: quiet hours for a Caribbean till. */
+/** The next scheduled export at 03:17 or 15:17 UTC, strictly after now. */
 export function nextBackupAt(now: number): number {
   const d = new Date(now);
   const at = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 3, 17);
-  return at > now ? at : at + 24 * 60 * 60 * 1000;
+  const afternoon = at + 12 * 60 * 60 * 1000;
+  if (now < at) return at;
+  return now < afternoon ? afternoon : at + 24 * 60 * 60 * 1000;
 }
 
 export function backupKey(now: number): string {

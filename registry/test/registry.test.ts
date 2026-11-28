@@ -1241,9 +1241,11 @@ describe('backups', () => {
     });
   });
 
-  it('schedules for the next 03:17 UTC', () => {
+  it('schedules for 03:17 and 15:17 UTC, including at the slot boundaries', () => {
     expect(new Date(nextBackupAt(Date.UTC(2026, 10, 4, 1, 0))).toISOString()).toBe('2026-11-04T03:17:00.000Z');
-    expect(new Date(nextBackupAt(Date.UTC(2026, 10, 4, 3, 17))).toISOString()).toBe('2026-11-05T03:17:00.000Z');
+    expect(new Date(nextBackupAt(Date.UTC(2026, 10, 4, 3, 17))).toISOString()).toBe('2026-11-04T15:17:00.000Z');
+    expect(new Date(nextBackupAt(Date.UTC(2026, 10, 4, 15, 16, 59))).toISOString()).toBe('2026-11-04T15:17:00.000Z');
+    expect(new Date(nextBackupAt(Date.UTC(2026, 10, 4, 15, 17))).toISOString()).toBe('2026-11-05T03:17:00.000Z');
   });
 
   it('the Worker never forwards /internal/', async () => {

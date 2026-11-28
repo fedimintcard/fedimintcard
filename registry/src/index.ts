@@ -168,9 +168,11 @@ export class Registry {
     this.env = env;
     ctx.blockConcurrencyWhile(async () => {
       migrate(ctx.storage);
-      // The nightly backup runs on the object's alarm; arm it if nothing is.
-      if ((await ctx.storage.getAlarm()) === null) {
-        await ctx.storage.setAlarm(nextBackupAt(Date.now()));
+      // Bring an old daily alarm forward while preserving any earlier retry.
+      const currentAlarm = await ctx.storage.getAlarm();
+      const nextSlot = nextBackupAt(Date.now());
+      if (currentAlarm === null || currentAlarm > nextSlot) {
+        await ctx.storage.setAlarm(nextSlot);
       }
       try {
         await applySetup(ctx.storage, env.OPERATOR_SETUP, Date.now());
@@ -181,7 +183,7 @@ export class Registry {
     });
   }
 
-  /** The nightly backup. A failure is recorded (backup-status) and retried in an hour. */
+  /** The scheduled backup. A failure is recorded (backup-status) and retried in an hour. */
   async alarm(): Promise<void> {
     const now = Date.now();
     try {
