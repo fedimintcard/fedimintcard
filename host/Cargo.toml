@@ -86,3 +86,9 @@ lto = true
 opt-level = "z"
 panic = "unwind"
 strip = true
+
+# Fedimint requires the 0.35 transport protocol. Keep that implementation and
+# update its certificate library until the supported upstream line does so.
+[patch.crates-io]
+iroh = { path = "vendor/iroh-0.35.0" }
+iroh-relay = { path = "vendor/iroh-relay-0.35.0" }
