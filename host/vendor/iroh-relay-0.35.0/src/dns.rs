@@ -37,6 +37,11 @@ fn usable_system_config(
     let (config, options) = system.unwrap_or_default();
     let (domain, search, mut servers) = config.into_parts();
     servers.retain(|server| !WINDOWS_BAD_SITE_LOCAL_DNS_SERVERS.contains(&server.ip));
+    // Preserve split DNS retries when an earlier Unix resolver returns NXDOMAIN.
+    #[cfg(unix)]
+    for server in &mut servers {
+        server.trust_negative_responses = false;
+    }
     if servers.is_empty() {
         servers = ResolverConfig::udp_and_tcp(&GOOGLE).into_parts().2;
     }
@@ -58,12 +63,7 @@ fn mobile_resolver_config(bytes: &[u8]) -> Option<(ResolverConfig, ResolverOpts)
     let servers = parsed
         .nameservers
         .iter()
-        .map(|ip| {
-            let mut server = NameServerConfig::udp_and_tcp(ip.into());
-            // A split-DNS deployment can resolve the name on a later server.
-            server.trust_negative_responses = false;
-            server
-        })
+        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
         .collect();
     let domain = parsed
         .get_system_domain()
@@ -474,6 +474,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(config.name_servers()[0].ip.to_string(), "192.0.2.8");
         assert_eq!(config.search().len(), 1);
+        #[cfg(unix)]
         assert!(!config.name_servers()[0].trust_negative_responses);
         for system in [
             None,
