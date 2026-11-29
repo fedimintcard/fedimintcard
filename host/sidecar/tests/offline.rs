@@ -48,6 +48,7 @@ use tower::ServiceExt as _;
 #[derive(Default)]
 struct FakeCard {
     version: u64,
+    mint_v2_federation: Option<String>,
     slots: Vec<(u8, String)>,
     notes: Vec<Value>,
     txs: Vec<Value>,
@@ -249,6 +250,16 @@ async fn federations(State(r): S) -> Response {
     r.down().unwrap_or_else(|| ok(json!({"ok": true})))
 }
 
+async fn federations_v2(State(r): S, Json(report): Json<Value>) -> Response {
+    if let Some(down) = r.down() {
+        return down;
+    }
+    if report["mint_version"] != "v2" || report["tbs_pks"].as_object().is_none_or(|keys| keys.is_empty()) {
+        return fail(422, "missing mint v2 keys");
+    }
+    ok(json!({"ok": true, "mint_version": "v2", "federation_id": report["federation_id"]}))
+}
+
 async fn state(State(r): S, Path(id): Path<String>) -> Response {
     if let Some(d) = r.down() {
         return d;
@@ -269,6 +280,10 @@ async fn state(State(r): S, Path(id): Path<String>) -> Response {
         "open_txs": open,
         "releases": c.releases,
     });
+    if let Some(federation) = &c.mint_v2_federation {
+        v["federation_id"] = json!(federation);
+        v["mint_version"] = json!("v2");
+    }
     if !r.before_strandings.load(Ordering::SeqCst) {
         v["stranded"] = json!(stranded_of(c, now_ms()));
     }
@@ -668,6 +683,7 @@ async fn serve(r: Arc<FakeOps>) -> String {
     let app = axum::Router::new()
         .route("/registry/cert-key", get(cert_key))
         .route("/federations", post(federations))
+        .route("/federations/mintv2", post(federations_v2))
         .route("/cards/{id}/state", get(state))
         .route("/cards/{id}/intent", post(intent))
         .route("/cards/{id}/submitted", post(submitted))
@@ -806,7 +822,10 @@ impl Till {
     }
 
     async fn new_fees(cfg: OfflineConfig, fees: bool) -> anyhow::Result<Self> {
-        let fed = federation_fees(fees).await?;
+        Self::with_federation(cfg, federation_fees(fees).await?).await
+    }
+
+    async fn with_federation(cfg: OfflineConfig, fed: FederationTest) -> anyhow::Result<Self> {
         let client = fed.new_client().await;
         fund(&client, Amount::from_sats(10_000)).await?;
         let wallet = Wallet::from_client(client).await?;
@@ -2803,6 +2822,11 @@ async fn an_offline_charge_with_a_fee_margin_is_sent_and_accepted() -> anyhow::R
     let txid = body["txid"].as_str().unwrap();
     assert!(t.reg.outcomes.lock().unwrap().iter().any(|o| o["txid"] == txid && o["accepted"] == true));
     // The change, short by the margin, lands on the card at its next tap.
+    let wallet_after = t.cw.wallet.balance_msat().await?;
+    let ledger = SalesStore::open(t.dir.path().join("sales.json"))?;
+    let settlement = ledger.file.wallet_credits.get(c["txid"].as_str().unwrap()).expect("per-sale credit");
+    assert_eq!(settlement.notes_msat, till_msat);
+    assert_eq!(Some(settlement.wallet_credit_msat), wallet_after.checked_sub(bal0));
     t.tap(&card);
     let r = card_balance_job(&mut t.cw, Some(&t.ops), &t.sales).await;
     assert_eq!(r.status, 200, "{:?}", r.body);
@@ -4223,5 +4247,41 @@ async fn with_the_registry_unreachable_the_till_keeps_its_old_key() -> anyhow::R
     t.reg.cert_down.store(false, Ordering::SeqCst);
     t.attach_tap(&card).await?;
     assert_eq!(t.cw.cert_key, Some(hex::encode(t.reg.cert_pub())), "picked up once the registry answers");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mint_v2_offline_receipt_tracks_the_single_net_wallet_credit() -> anyhow::Result<()> {
+    let fixtures = Fixtures::new_primary(fedimint_mintv2_client::MintClientInit, fedimint_card_fed_tests::ten_msat_mint::TenMsatMint)
+        .with_module(DummyClientInit, DummyInit);
+    let fed = tokio::time::timeout(Duration::from_secs(60), fixtures.new_fed_builder(0).build()).await?;
+    let mut t = Till::with_federation(OfflineConfig::default(), fed).await?;
+    let card = Rc::new(RefCell::new(SoftCard::v4()));
+    let card_id = provision(&t.reg, &card);
+    t.reg.cards.lock().unwrap().get_mut(&card_id).unwrap().mint_v2_federation = Some(t.cw.wallet.federation_id().to_string());
+    t.load(&card, &[4096]).await?;
+    // This fixture funds the card from the merchant wallet. Settle its change before measuring a sale.
+    for op in t.cw.wallet.client.get_active_operations().await {
+        tokio::time::timeout(Duration::from_secs(30), t.cw.wallet.client.await_no_active_states(op)).await?;
+    }
+    let before = t.cw.wallet.balance_msat().await?;
+    t.set_down(true);
+    let (status, signed) = t.charge(&card, 2000, "offline-credit").await;
+    assert_eq!(status, 200, "{signed}");
+    assert_eq!(signed["offline"], true);
+    assert!(signed["wallet_credit_msat"].is_null());
+    let txid = signed["txid"].as_str().unwrap();
+    t.set_down(false);
+    let result = t.send().await;
+    assert!(result["settled"].as_array().unwrap().iter().any(|s| s == txid), "{result}");
+    let balance = t.cw.wallet.balance_msat().await?;
+    let book = SalesStore::open(t.dir.path().join("sales.json"))?;
+    assert_eq!(book.file.sales.len(), 1);
+    let credit = book.file.wallet_credits[txid];
+    assert_eq!(credit.notes_msat, 2000 + signed["overpaid_msat"].as_u64().unwrap());
+    assert_eq!(credit.wallet_credit_msat, balance - before);
+    assert!(credit.wallet_credit_msat < credit.notes_msat);
+    t.send().await;
+    assert_eq!(t.cw.wallet.balance_msat().await?, balance);
     Ok(())
 }

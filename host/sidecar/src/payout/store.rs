@@ -15,7 +15,10 @@ use serde_json::{Value, json};
 use crate::state::write_private_json;
 
 pub const PAYOUT_FILE: &str = "payout.json";
-pub const PAYOUT_VERSION: u32 = 1;
+// Versions before 2 ignore unknown fields. A file containing a recipient pin
+// must make those older binaries refuse payout processing after a downgrade.
+pub const PAYOUT_VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
 
 /// 21 million BTC, in sats.
 pub const MAX_SAT: u64 = 2_100_000_000_000_000;
@@ -189,6 +192,7 @@ pub enum State {
     Resolving,
     /// Lightning: the checked invoice is saved; nothing funded.
     Invoiced,
+    AwaitingApproval,
     /// Lightning: saved before the wallet pays; the wallet's own record of the invoice settles it.
     Funding,
     Paid,
@@ -211,6 +215,7 @@ impl State {
         match self {
             State::Resolving => "resolving",
             State::Invoiced => "invoiced",
+            State::AwaitingApproval => "awaiting_approval",
             State::Funding => "funding",
             State::Paid => "paid",
             State::Failed => "failed",
@@ -223,7 +228,7 @@ impl State {
 
     /// Not settled: the value may still leave the wallet.
     pub fn is_open(self) -> bool {
-        matches!(self, State::Resolving | State::Invoiced | State::Funding | State::Exporting)
+        matches!(self, State::Resolving | State::Invoiced | State::AwaitingApproval | State::Funding | State::Exporting)
     }
 
     /// The worker drives it: open, or a reclaim in flight (value coming back, never leaving).
@@ -233,7 +238,19 @@ impl State {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepQuote {
+    pub wallet_id: String,
+    pub gateway_msat: u64,
+    pub federation_estimate_msat: u64,
+    pub federation_limit_msat: u64,
+    pub expires_at_ms: u64,
+    pub settings: Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_quote: Option<SweepQuote>,
     pub id: String,
     pub kind: Kind,
     pub origin: Origin,
@@ -288,6 +305,7 @@ impl Record {
             Kind::Ecash => State::Exporting,
         };
         Self {
+            sweep_quote: None,
             id: format!("po_{}", hex::encode(rand::random::<[u8; 8]>())),
             kind,
             origin,
@@ -351,6 +369,13 @@ impl Record {
         });
         if self.kind == Kind::Lightning {
             v["address"] = json!(self.address);
+            if let Some(q) = &self.sweep_quote {
+                v["quote"] = json!({
+                    "wallet_id": q.wallet_id, "amount_msat": self.amount_msat,
+                    "gateway_fee_msat": q.gateway_msat, "federation_fee_estimate_msat": q.federation_estimate_msat,
+                    "max_total_fee_msat": q.gateway_msat + q.federation_limit_msat, "expires_at_ms": q.expires_at_ms,
+                });
+            }
             v["payment_hash"] = json!(self.payment_hash);
             v["fee_cap_sat"] = json!(self.fee_cap_msat / 1000);
             if let Some(f) = self.fee_paid_msat {
@@ -385,6 +410,19 @@ pub struct PayoutFile {
     pub destination: Option<Destination>,
     #[serde(default)]
     pub pending: Option<PendingDestination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_grant: Option<super::flash::Grant>,
+    /// The owner's standalone register grant (`register.rs`): it can only flip `settings.mode`'s
+    /// automatic half for the destination it names. It changes nothing about how a payout is paid,
+    /// so it does not raise the file version: an older build ignores it (no register control) and
+    /// drops it on its next write, which fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_grant: Option<super::register::Grant>,
+    /// Bumped by [`PayoutStore::commit`] whenever `settings.mode.auto()` changes, from any
+    /// writer (admin, Flash POS, standalone register). Registers compare against it so a stale or
+    /// replayed switch never undoes a newer change made elsewhere.
+    #[serde(default)]
+    pub auto_revision: u64,
     #[serde(default)]
     pub records: Vec<Record>,
     /// When the next automatic payout may start.
@@ -419,7 +457,7 @@ impl PayoutStore {
                 }
                 f
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PayoutFile { version: PAYOUT_VERSION, ..Default::default() },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PayoutFile { version: LEGACY_VERSION, ..Default::default() },
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         Ok(Self { path, file })
@@ -450,7 +488,13 @@ impl PayoutStore {
     pub fn commit(&mut self, f: impl FnOnce(&mut PayoutFile)) -> Result<()> {
         let before = self.file.clone();
         f(&mut self.file);
-        self.file.version = PAYOUT_VERSION;
+        // The one canonical automatic setting: every writer goes through here, so every change
+        // of it is counted, whoever made it. Writers never set the counter themselves.
+        self.file.auto_revision = before.auto_revision;
+        if before.settings.mode.auto() != self.file.settings.mode.auto() {
+            self.file.auto_revision = before.auto_revision.saturating_add(1);
+        }
+        self.file.version = if self.file.flash_grant.is_some() { PAYOUT_VERSION } else { LEGACY_VERSION };
         if let Err(e) = write_private_json(&self.path, &self.file) {
             self.file = before;
             return Err(e);

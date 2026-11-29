@@ -953,3 +953,177 @@ fn settings_round_trip_with_defaults() {
     assert_eq!(s.mode, Mode::Auto);
     assert_eq!(s.to_json()["interval_minutes"], 1_440);
 }
+
+struct FlashProvider {
+    recipient: Option<&'static str>,
+    wrong_memo: bool,
+}
+impl Fetch for FlashProvider {
+    fn get_json(&self, url: Url) -> BoxFuture<'_, Result<Value, FetchError>> {
+        let answer = if url.host_str() == Some("test.flashapp.me") {
+            let mut d = well_known("https://ibex.test.flashapp.me/pay/lnurl/shop");
+            d["metadata"] = json!(if self.wrong_memo { r#"[["text/plain","other"]]"# } else { r#"[["text/plain","direct"]]"# });
+            d
+        } else {
+            assert_eq!(url.host_str(), Some("ibex.test.flashapp.me"));
+            let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(q["expectedWalletId"], "first-wallet");
+            if q.contains_key("checkRecipient") {
+                let reply = json!({"recipientWalletId": self.recipient});
+                return Box::pin(async move { Ok(reply) });
+            }
+            let amount = q["amount"].parse().unwrap();
+            let invoice = invoice_with(Currency::Regtest, amount, None, Duration::from_secs(600), rand::random());
+            let mut v = json!({"pr":invoice});
+            if let Some(id) = self.recipient {
+                v["recipientWalletId"] = json!(id);
+            }
+            v
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+/// Exercise the real scheduler and its disk journal with a fake wallet and a
+/// stand-in for the merchant's Flash callback. No external services or funds.
+#[tokio::test]
+async fn scoped_flash_scheduler_only_funds_attested_invoices_and_never_repeats_a_settled_payout() {
+    for (recipient, wrong_memo, expected) in
+        [(None, false, 0), (Some("reassigned"), false, 0), (Some("first-wallet"), true, 0), (Some("first-wallet"), false, 1)]
+    {
+        let fx = Fx::new(200_000);
+        let service = FlashProvider { recipient, wrong_memo };
+        let engine = Engine { dir: fx.dir.path(), backend: &fx.wallet, fetch: &service };
+        pair_flash_fixture(&fx, &engine).await;
+        engine.sweep(WAIT).await;
+        engine.sweep(WAIT).await;
+        assert_eq!(fx.wallet.funded(), expected, "unexpected funding for {recipient:?}, wrong_memo={wrong_memo}");
+        assert_eq!(fx.store().file().records.len(), 1);
+    }
+}
+
+async fn pair_flash_fixture(fx: &Fx, engine: &Engine<'_>) {
+    let p = engine.propose_destination("shop@test.flashapp.me").await.unwrap();
+    engine.confirm_destination(&p.token).unwrap();
+    fx.store()
+        .commit(|f| {
+            f.flash_grant = Some(
+                serde_json::from_value(json!({
+                    "wallet_id":"first-wallet","address":"shop@test.flashapp.me",
+                    "confirmed_at_ms":f.destination.as_ref().unwrap().confirmed_at_ms,"token_hash":"fixture"
+                }))
+                .unwrap(),
+            );
+            f.next_auto_at_ms = 0;
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sweep_review_pins_fees_and_recipient_and_never_funds_on_refresh() {
+    for variation in ["unchanged", "fees", "expired", "wallet", "threshold", "revoked"] {
+        let fx = Fx::new(200_000);
+        let service = FlashProvider { recipient: Some("first-wallet"), wrong_memo: false };
+        let engine = Engine { dir: fx.dir.path(), backend: &fx.wallet, fetch: &service };
+        pair_flash_fixture(&fx, &engine).await;
+        fx.mode(Mode::Manual);
+        if variation == "threshold" {
+            fx.settings(|s| s.threshold_sat = 200_001);
+        }
+        let binding = fx.manual("preview-1").unwrap();
+        let preview = engine.preview_sweep(binding.clone()).await;
+        if variation == "threshold" {
+            assert_eq!(code(&preview), "below_threshold");
+            assert_eq!(fx.wallet.funded(), 0);
+            continue;
+        }
+        let r = preview.unwrap();
+        assert_eq!(r.state, State::AwaitingApproval);
+        assert_eq!(r.sweep_quote.as_ref().unwrap().gateway_msat, GATEWAY_FEE);
+        assert_eq!(engine.preview_sweep(binding).await.unwrap().id, r.id);
+        engine.sweep(WAIT).await;
+        assert_eq!(fx.wallet.funded(), 0);
+        match variation {
+            "expired" => {
+                let mut rec = fx.get(&r.id);
+                rec.sweep_quote.as_mut().unwrap().expires_at_ms = 0;
+                fx.store().put(&rec).unwrap();
+            }
+            "revoked" => fx.store().commit(super::flash::remove_grant).unwrap(),
+            "fees" => *fx.wallet.ln_quote.lock().unwrap() = Ok(1),
+            _ => (),
+        }
+        let changed = FlashProvider { recipient: Some("different-wallet"), wrong_memo: false };
+        let e = Engine { dir: fx.dir.path(), backend: &fx.wallet, fetch: if variation == "wallet" { &changed } else { &service } };
+        let first = e.approve_sweep(&r.id, WAIT).await;
+        if variation == "unchanged" {
+            assert_eq!(first.unwrap().state, State::Paid);
+            assert_eq!(e.approve_sweep(&r.id, WAIT).await.unwrap().state, State::Paid);
+            assert_eq!(fx.wallet.funded(), 1);
+            assert_eq!(fx.store().file().records.len(), 1);
+        } else {
+            assert!(first.is_err(), "{}", variation);
+            assert_eq!(fx.wallet.funded(), 0, "{}", variation);
+        }
+    }
+}
+
+#[tokio::test]
+async fn migrated_flash_recipient_pins_the_credited_wallet_and_its_invoice_metadata() {
+    struct Migrated {
+        response: Value,
+    }
+    impl Fetch for Migrated {
+        fn get_json(&self, url: Url) -> BoxFuture<'_, Result<Value, FetchError>> {
+            let mut answer = self.response.clone();
+            if url.path().starts_with("/.well-known/") {
+                answer = well_known("https://ibex.test.flashapp.me/pay/lnurl/shop");
+                answer["metadata"] = json!(r#"[["text/plain","old USD memo"]]"#);
+            } else {
+                let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+                assert_eq!(query["expectedWalletId"], "receiving-usdt");
+                if let Some(amount) = query.get("amount") {
+                    answer["pr"] =
+                        json!(invoice_with(Currency::Regtest, amount.parse().unwrap(), None, Duration::from_secs(60), rand::random()));
+                }
+            }
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+    for (presented, recipient, metadata, paid) in [
+        ("display-usd", "receiving-usdt", Some(r#"[["text/plain","direct"]]"#), true),
+        ("other", "receiving-usdt", Some(r#"[["text/plain","direct"]]"#), false),
+        ("display-usd", "other", Some(r#"[["text/plain","direct"]]"#), false),
+        ("display-usd", "receiving-usdt", None, false),
+        ("display-usd", "receiving-usdt", Some(r#"[["text/plain","wrong"]]"#), false),
+    ] {
+        let fx = Fx::new(200_000);
+        let fetch = Migrated { response: json!({"recipientWalletId":recipient,"presentedWalletId":presented,"receiveMetadata":metadata}) };
+        let e = Engine { dir: fx.dir.path(), backend: &fx.wallet, fetch: &fetch };
+        let d = e.propose_destination("shop@test.flashapp.me").await.unwrap();
+        e.confirm_destination(&d.token).unwrap();
+        fx.mode(Mode::Manual);
+        fx.store()
+            .commit(|f| {
+                f.flash_grant = Some(
+                    serde_json::from_value(json!({"wallet_id":"receiving-usdt",
+            "presented_wallet_id":"display-usd","address":"shop@test.flashapp.me","token_hash":"fixture",
+            "confirmed_at_ms":f.destination.as_ref().unwrap().confirmed_at_ms}))
+                    .unwrap(),
+                )
+            })
+            .unwrap();
+        let result = e.preview_sweep(fx.manual("fee-review").unwrap()).await;
+        assert_eq!(result.is_ok(), paid);
+        assert_eq!(fx.wallet.funded(), 0);
+        if let Ok(rec) = result {
+            assert_eq!(rec.sweep_quote.as_ref().unwrap().wallet_id, "receiving-usdt");
+            let deadline = rec.sweep_quote.as_ref().unwrap().expires_at_ms;
+            assert!(deadline > rec.created_at_ms && deadline <= rec.updated_at_ms + 45_000);
+            for _ in 0..2 {
+                assert_eq!(e.approve_sweep(&rec.id, WAIT).await.unwrap().state, State::Paid);
+            }
+            assert_eq!(fx.wallet.funded(), 1);
+        }
+    }
+}

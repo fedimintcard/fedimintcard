@@ -52,6 +52,9 @@ use crate::wallet::WalletPay;
 
 /// Least time an invoice must have left when it is accepted.
 pub const MIN_EXPIRY_SECS: u64 = 120;
+// The bound IBEX receive address issues one-minute invoices. Leave a routing
+// window after approval and check the signed expiry once more before funding.
+const ROUTING_WINDOW_MS: u64 = 15_000;
 /// A failed automatic payout is tried again after this long (or the interval, if shorter).
 pub const RETRY_MS: u64 = 15 * 60_000;
 /// How long a resolved destination waits for the merchant's confirm.
@@ -269,7 +272,8 @@ impl Engine<'_> {
         });
         Ok(json!({
             "ok": true,
-            "settings": f.settings.to_json(),
+            "flash_sweep_paired": f.flash_grant.is_some(), "settings": f.settings.to_json(),
+            "register_sweep_paired": f.register_grant.is_some(), "auto_revision": f.auto_revision,
             "ecash_step_sat": ecash_step_sat(self.backend.min_note_msat()),
             "destination": f.destination.as_ref().map(Destination::to_json),
             "pending_destination": f.pending.as_ref().filter(|p| p.expires_at_ms > now).map(PendingDestination::to_json),
@@ -338,6 +342,8 @@ impl Engine<'_> {
         d.problem = None;
         store
             .commit(|f| {
+                super::flash::remove_grant(f);
+                super::register::remove_grant(f);
                 f.destination = Some(d);
                 f.pending = None;
                 if f.next_auto_at_ms <= now {
@@ -351,6 +357,8 @@ impl Engine<'_> {
         let mut store = self.store()?;
         store
             .commit(|f| {
+                super::flash::remove_grant(f);
+                super::register::remove_grant(f);
                 f.destination = None;
                 f.pending = None;
             })
@@ -387,6 +395,22 @@ impl Engine<'_> {
 
     /// One Lightning payout. Manual requests bind the recipient the merchant reviewed under the payout lock.
     pub async fn lightning(&self, manual: Option<ManualLightning>, amount_sat: Option<u64>, wait: Duration) -> Result<Record, Reply> {
+        self.prepare_lightning(manual, amount_sat, wait, false).await
+    }
+
+    /// Calculate the next automatic sweep while scheduled sends are off. Only an explicit
+    /// approval of this saved invoice may fund it. The periodic worker can only expire it.
+    pub async fn preview_sweep(&self, binding: ManualLightning) -> Result<Record, Reply> {
+        self.prepare_lightning(Some(binding), None, Duration::ZERO, true).await
+    }
+
+    async fn prepare_lightning(
+        &self,
+        manual: Option<ManualLightning>,
+        amount_sat: Option<u64>,
+        wait: Duration,
+        review: bool,
+    ) -> Result<Record, Reply> {
         let mut store = self.store()?;
         let origin = if manual.is_some() { Origin::Manual } else { Origin::Auto };
         let amount_req = match amount_sat {
@@ -397,6 +421,9 @@ impl Engine<'_> {
         if let Some(request) = &manual
             && let Some(had) = store.by_request(&request.request_id).cloned()
         {
+            if review != had.sweep_quote.is_some() {
+                return Err(Reply::fail(409, "request_conflict", "This request ID belongs to a different payout action."));
+            }
             if had.address.as_ref().is_some_and(|address| address != &request.expected_destination)
                 || had.destination_confirmed_at_ms.is_some_and(|stamp| stamp != request.expected_confirmed_at_ms)
             {
@@ -409,6 +436,13 @@ impl Engine<'_> {
         }
         Self::halted(&store)?;
         let settings = store.file().settings;
+        if review && (settings.mode != super::store::Mode::Manual || store.file().flash_grant.is_none()) {
+            return Err(Reply::fail(
+                409,
+                "review_unavailable",
+                "Pause automatic sends and pair the receiving Flash wallet before reviewing a sweep.",
+            ));
+        }
         let allowed = match origin {
             Origin::Manual => settings.mode.manual(),
             Origin::Auto => settings.mode.auto(),
@@ -442,6 +476,9 @@ impl Engine<'_> {
             r.body["available_sat"] = json!(max / 1000);
             return Err(r);
         }
+        if review && amount_msat < settings.threshold_sat.saturating_mul(1000) {
+            return Err(Reply::fail(409, "below_threshold", "The automatic sweep threshold has not been reached."));
+        }
         if amount_msat < dest.min_sendable_msat {
             return Err(Reply::fail(
                 400,
@@ -473,7 +510,7 @@ impl Engine<'_> {
             Ok(a) => a,
             Err(e) => return self.fail(&mut store, rec, Reply::fail(409, "destination_changed", e)),
         };
-        let params = match lnurl::pay_params(self.fetch, &addr).await {
+        let mut params = match lnurl::pay_params(self.fetch, &addr).await {
             Ok(p) => p,
             Err(e) => {
                 if matches!(e, LnurlError::Identity(_) | LnurlError::Fetch(FetchError::Unsafe(_))) {
@@ -491,13 +528,33 @@ impl Engine<'_> {
             let r = Reply::fail(400, "outside_sendable", format!("the address now takes {} to {} msat", params.min_msat, params.max_msat));
             return self.fail(&mut store, rec, r);
         }
-        let pr = match lnurl::request_invoice(self.fetch, &params, amount_msat).await {
-            Ok(pr) => pr,
-            Err(e) => return self.fail(&mut store, rec, e.reply()),
+        let grant = store.file().flash_grant.as_ref();
+        let issued = if let Some(g) = grant {
+            super::flash::invoice(self.fetch, g, &dest, &mut params, amount_msat).await
+        } else {
+            lnurl::request_invoice(self.fetch, &params, amount_msat).await
         };
-        let expect =
-            Expect { amount_msat, currency, description_hash: params.metadata_hash, now_ms: now_ms(), min_expiry_secs: MIN_EXPIRY_SECS };
-        let checked = match lnurl::check_invoice(&pr, &expect) {
+        let pr = match issued {
+            Ok(pr) => pr,
+            Err(e) => {
+                if matches!(e, LnurlError::Identity(_)) {
+                    self.mark_destination(&mut store, "Flash did not confirm this payout belongs to the bound wallet".to_owned());
+                }
+                return self.fail(&mut store, rec, e.reply());
+            }
+        };
+        let expect = Expect {
+            amount_msat,
+            currency,
+            description_hash: params.metadata_hash,
+            now_ms: now_ms(),
+            min_expiry_secs: if grant.is_some() { 30 } else { MIN_EXPIRY_SECS },
+        };
+        let checked = match if grant.is_some() {
+            lnurl::check_invoice_description(&pr, &expect, params.flash_plain_description.as_deref())
+        } else {
+            lnurl::check_invoice(&pr, &expect)
+        } {
             Ok(c) => c,
             Err(d) => return self.fail(&mut store, rec, Reply::fail(502, "invoice_rejected", d)),
         };
@@ -511,7 +568,68 @@ impl Engine<'_> {
         rec.payment_hash = Some(checked.payment_hash);
         rec.payee = Some(checked.payee);
         rec.state = State::Invoiced;
+        if review {
+            let invoice = rec.bolt11.as_deref().expect("just checked");
+            let gateway = match self.backend.quote_gateway_fee(invoice.to_owned()).await {
+                Ok(fee) if fee <= rec.fee_cap_msat => fee,
+                _ => return self.fail(&mut store, rec, Reply::fail(409, "fee_unavailable", "No gateway quote within the fee limit.")),
+            };
+            let contract = amount_msat + gateway;
+            let limit = match funds.ln_fee_bound(amount_msat, contract) {
+                Ok(n) => n,
+                Err(r) => return self.fail(&mut store, rec, r),
+            };
+            let estimate = match self.backend.ln_send_fee_quote(contract).await {
+                Ok(n) if n <= limit => n,
+                _ => return self.fail(&mut store, rec, Reply::fail(409, "fee_unavailable", "The federation fee could not be verified.")),
+            };
+            rec.sweep_quote = Some(super::store::SweepQuote {
+                wallet_id: store.file().flash_grant.as_ref().expect("checked above").wallet_id.clone(),
+                gateway_msat: gateway,
+                federation_estimate_msat: estimate,
+                federation_limit_msat: limit,
+                expires_at_ms: expect.now_ms.saturating_add(60_000).min(checked.expires_at_ms.saturating_sub(ROUTING_WINDOW_MS)),
+                settings,
+            });
+            rec.fee_cap_msat = gateway;
+            rec.fee_allowance_msat = limit;
+            rec.state = State::AwaitingApproval;
+            self.save(&mut store, &mut rec)?;
+            return Ok(rec);
+        }
         self.save(&mut store, &mut rec)?;
+        self.fund(&mut store, rec, wait).await
+    }
+
+    pub async fn approve_sweep(&self, id: &str, wait: Duration) -> Result<Record, Reply> {
+        let mut store = self.store()?;
+        let rec = store
+            .get(id)
+            .filter(|r| r.sweep_quote.is_some())
+            .cloned()
+            .ok_or_else(|| Reply::fail(404, "no_quote", "Sweep quote not found."))?;
+        if rec.state != State::AwaitingApproval {
+            return self.replay(&mut store, rec, Kind::Lightning, None, wait).await;
+        }
+        Self::halted(&store)?;
+        let quote = rec.sweep_quote.as_ref().expect("filtered above");
+        let dest = store.file().destination.as_ref();
+        let same = dest.is_some_and(|d| {
+            Some(&d.address) == rec.address.as_ref() && Some(d.confirmed_at_ms) == rec.destination_confirmed_at_ms && d.problem.is_none()
+        }) && store.file().flash_grant.as_ref().is_some_and(|g| {
+            g.wallet_id == quote.wallet_id
+                && Some(&g.address) == rec.address.as_ref()
+                && Some(g.confirmed_at_ms) == rec.destination_confirmed_at_ms
+        });
+        if !same || store.file().settings != quote.settings || now_ms() >= quote.expires_at_ms {
+            return self.fail(&mut store, rec, Reply::fail(409, "quote_changed", "Review a fresh sweep quote."));
+        }
+        let callback = dest.and_then(|d| LnAddress::parse(&d.address).ok()).and_then(|a| super::flash::callback(&a));
+        if let Some(url) = callback {
+            super::flash::lookup_recipient(self.fetch, url, store.file().flash_grant.as_ref()).await?;
+        } else {
+            return Err(Reply::fail(409, "sweep_binding", "Verify the receiving Flash wallet again."));
+        }
         self.fund(&mut store, rec, wait).await
     }
 
@@ -558,11 +676,23 @@ impl Engine<'_> {
         // can make (up to the cap), checked against the client's own quote at the gateway's fee
         // now. A schedule the bound does not hold for, or a quote above it, funds nothing.
         let contract_hi = rec.amount_msat.saturating_add(rec.fee_cap_msat);
+        // A reviewed transfer fixes the gateway ceiling, but the wallet may choose a cheaper gateway.
+        // Bound that whole range before funding so its federation fees also fit the approval.
         rec.fee_allowance_msat = match funds.ln_fee_bound(rec.amount_msat, contract_hi) {
             Ok(b) => b,
             Err(r) => return self.fail(store, rec, r),
         };
         match self.backend.ln_send_fee_quote(rec.amount_msat.saturating_add(gateway)).await {
+            Ok(q)
+                if rec.sweep_quote.as_ref().is_some_and(|v| {
+                    now_ms() >= v.expires_at_ms
+                        || gateway != v.gateway_msat
+                        || v.federation_estimate_msat != q
+                        || rec.fee_allowance_msat > v.federation_limit_msat
+                }) =>
+            {
+                return self.fail(store, rec, Reply::fail(409, "quote_changed", "The sweep quote changed or expired. Review a new quote."));
+            }
             Ok(q) if q <= rec.fee_allowance_msat => {}
             Ok(q) => {
                 let r = Reply::fail(
@@ -585,6 +715,11 @@ impl Engine<'_> {
         if cost > funds.spendable_msat.saturating_add(held) {
             let r = Reply::fail(409, "insufficient_available", "the funds moved while the invoice was fetched; nothing was paid");
             return self.fail(store, rec, r);
+        }
+        let signed_deadline = crate::wallet::parse_bolt11(&bolt11).ok().and_then(|i| i.expires_at());
+        let minimum_deadline = Duration::from_millis(now_ms().saturating_add(ROUTING_WINDOW_MS));
+        if signed_deadline.is_none_or(|expiry| expiry <= minimum_deadline) {
+            return self.fail(store, rec, Reply::fail(409, "invoice_expired", "Request a fresh invoice before paying."));
         }
         // Saved before the wallet is asked to pay: a crash from here on is settled from the
         // wallet's own record of this invoice.
@@ -682,6 +817,13 @@ impl Engine<'_> {
     /// Drive a payout the worker drives to an outcome from the wallet's records.
     pub async fn drive(&self, store: &mut PayoutStore, mut rec: Record, wait: Duration) -> Result<Record, Reply> {
         match rec.state {
+            State::AwaitingApproval => {
+                if rec.sweep_quote.as_ref().is_none_or(|q| now_ms() >= q.expires_at_ms) {
+                    rec.state = State::Failed;
+                    rec.detail = Some("Sweep quote expired before approval.".into());
+                    self.record(store, &mut rec);
+                }
+            }
             State::Resolving => {
                 rec.state = State::Failed;
                 rec.detail = Some("stopped before an invoice was saved; nothing was paid".into());

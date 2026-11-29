@@ -518,6 +518,24 @@
               </div>
             </section>
             <section>
+              <h2 class="section-label">Flash POS sweeps</h2>
+              <div class="panel">
+                <p>Let a Flash POS register switch automatic sweeps on or off for your confirmed Flash account. Generating a new code replaces the previous sweep pairing.</p>
+                <p id="flashDestination"></p>
+                <button type="button" id="flashPair">Create sweep pairing</button>
+                <button type="button" class="quiet" id="revokeFlash">Revoke sweep access</button>
+              </div>
+            </section>
+            <section>
+              <h2 class="section-label">Register sweep switch</h2>
+              <div class="panel">
+                <p>Let a paired Fedimint Card POS register switch automatic sweeps on or off. Sweeps still go only to the Lightning address you confirmed, with your limits. Generating a new code replaces the previous one.</p>
+                <p id="registerDestination"></p>
+                <button type="button" id="registerPair">Create register sweep code</button>
+                <button type="button" class="quiet" id="revokeRegister">Revoke register access</button>
+              </div>
+            </section>
+            <section>
               <h2 class="section-label">Registry</h2>
               <details id="connection" class="panel">
                 <summary>Connect this till</summary>
@@ -884,6 +902,13 @@
         renderRecovery();
         confirmed = p.destination?.address || '';
         confirmedAt = p.destination?.confirmed_at_ms;
+        const flash = /@(test\.)?flashapp\.me$/.test(confirmed);
+        el('flashDestination').textContent = flash ? confirmed : 'Confirm your Flash Lightning address under Payouts first.';
+        el('flashPair').disabled = !flash || !!p.destination?.problem;
+        el('revokeFlash').hidden = !p.flash_sweep_paired;
+        el('registerDestination').textContent = confirmed ? 'Sweeps go to ' + confirmed : 'Confirm a Lightning address under Payouts first.';
+        el('registerPair').disabled = !confirmed || !!p.destination?.problem;
+        el('revokeRegister').hidden = !p.register_sweep_paired;
         proposed = p.pending_destination || null;
         el('reviewAddress').hidden = !proposed;
         el('remove').hidden = !confirmed;
@@ -998,6 +1023,38 @@
           const v = await api(id, 'POST', d);
           dialog(title, help, { value: v.text, svg: v.qr_svg });
         });
+      el('flashPair').onclick = () => {
+        const d = {expected_destination: confirmed, expected_confirmed_at_ms: confirmedAt};
+        const url = el('pair').elements.url.value || defaultPosUrl;
+        if (url) d.url = url;
+        dialog('Give this register sweep control?', 'Only the ' + confirmed + ' Flash wallet can receive sweeps. Automatic sweeps will pause until enabled. Existing sweep pairing codes will stop working.', {
+          label: 'Create code',
+          action: async () => {
+            const v = await api('payout/flash-pair', 'POST', d);
+            await refresh();
+            dialog('Pair Flash POS', 'Scan this code in Flash POS while using the matching merchant account. Treat it as a password.', {value:v.text, svg:v.qr_svg});
+          },
+        });
+      };
+      el('revokeFlash').onclick = () => dialog('Revoke Flash POS sweep access?', 'All register sweep controls will be revoked and automatic sweeps will pause. Manual payout settings stay as configured.', {
+        label:'Revoke and pause', action: async () => {await api('payout/flash-pair','DELETE'); await refresh();}
+      });
+      el('registerPair').onclick = () => {
+        const d = {expected_destination: confirmed, expected_confirmed_at_ms: confirmedAt};
+        const url = el('pair').elements.url.value || defaultPosUrl;
+        if (url) d.url = url;
+        dialog('Give a register the sweep switch?', 'The register can only turn automatic sweeps to ' + confirmed + ' on or off. It cannot change the address, limits or reserve. Existing register sweep codes will stop working.', {
+          label: 'Create code',
+          action: async () => {
+            const v = await api('payout/register-pair', 'POST', d);
+            await refresh();
+            dialog('Register sweep code', 'In Fedimint Card POS, open Settings and scan this under Automatic sweeps. Treat it as a password.', {value:v.text, svg:v.qr_svg});
+          },
+        });
+      };
+      el('revokeRegister').onclick = () => dialog('Revoke register sweep access?', 'The register can no longer switch automatic sweeps. The current sweep setting stays as it is.', {
+        label:'Revoke', action: async () => {await api('payout/register-pair','DELETE'); await refresh();}
+      });
       form('options', (d) => {
         if (!savedSettings) throw Error('Refresh the till before changing payout settings.');
         const patch = {}, changes = [];
