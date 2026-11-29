@@ -18,3 +18,6 @@
 !host/sidecar/src/**
 !host/fed-tests/Cargo.toml
 !host/fed-tests/src/**
+!host/vendor/lockable-0.1.1/**
+!host/vendor/mainline-5.4.0/**
+!host/vendor/pkarr-3.10.0/**

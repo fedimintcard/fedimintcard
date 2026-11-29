@@ -7,7 +7,11 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use hickory_resolver::{name_server::TokioConnectionProvider, TokioResolver};
+use hickory_resolver::{
+    net::runtime::TokioRuntimeProvider,
+    proto::{op::Message, rr::RData},
+    TokioResolver,
+};
 use iroh_base::NodeId;
 use n0_future::{
     time::{self, Duration},
@@ -36,42 +40,27 @@ impl DnsResolver {
         let (system_config, mut options) =
             hickory_resolver::system_conf::read_system_conf().unwrap_or_default();
 
-        // Copy all of the system config, but strip the bad windows nameservers.  Unfortunately
-        // there is no easy way to do this.
-        let mut config = hickory_resolver::config::ResolverConfig::new();
-        if let Some(name) = system_config.domain() {
-            config.set_domain(name.clone());
-        }
-        for name in system_config.search() {
-            config.add_search(name.clone());
-        }
-        for nameserver_cfg in system_config.name_servers() {
-            if !WINDOWS_BAD_SITE_LOCAL_DNS_SERVERS.contains(&nameserver_cfg.socket_addr.ip()) {
-                config.add_name_server(nameserver_cfg.clone());
-            }
-        }
+        let (domain, search, mut servers) = system_config.into_parts();
+        servers.retain(|server| !WINDOWS_BAD_SITE_LOCAL_DNS_SERVERS.contains(&server.ip));
+        let config = hickory_resolver::config::ResolverConfig::from_parts(domain, search, servers);
 
         // see [`DnsResolver::lookup_ipv4_ipv6`] for info on why we avoid `LookupIpStrategy::Ipv4AndIpv6`
         options.ip_strategy = hickory_resolver::config::LookupIpStrategy::Ipv4thenIpv6;
 
         let mut builder =
-            TokioResolver::builder_with_config(config, TokioConnectionProvider::default());
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
         *builder.options_mut() = options;
-        DnsResolver(builder.build())
+        DnsResolver(builder.build().expect("plain DNS resolver configuration"))
     }
 
     /// Create a new DNS resolver configured with a single UDP DNS nameserver.
     pub fn with_nameserver(nameserver: SocketAddr) -> Self {
-        let mut config = hickory_resolver::config::ResolverConfig::new();
-        let nameserver_config = hickory_resolver::config::NameServerConfig::new(
-            nameserver,
-            hickory_resolver::proto::xfer::Protocol::Udp,
-        );
-        config.add_name_server(nameserver_config);
+        let mut server = hickory_resolver::config::NameServerConfig::udp(nameserver.ip());
+        server.connections[0].port = nameserver.port();
+        let config = hickory_resolver::config::ResolverConfig::from_name_servers(vec![server]);
 
-        let builder =
-            TokioResolver::builder_with_config(config, TokioConnectionProvider::default());
-        DnsResolver(builder.build())
+        let builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+        DnsResolver(builder.build().expect("plain DNS resolver configuration"))
     }
 
     /// Removes all entries from the cache.
@@ -94,7 +83,13 @@ impl DnsResolver {
     ) -> Result<impl Iterator<Item = IpAddr>> {
         let host = host.to_string();
         let addrs = time::timeout(timeout, self.0.ipv4_lookup(host)).await??;
-        Ok(addrs.into_iter().map(|ip| IpAddr::V4(ip.0)))
+        Ok(Message::from(addrs)
+            .answers
+            .into_iter()
+            .filter_map(|record| match record.data {
+                RData::A(ip) => Some(IpAddr::V4(ip.0)),
+                _ => None,
+            }))
     }
 
     /// Perform an ipv6 lookup with a timeout.
@@ -105,7 +100,13 @@ impl DnsResolver {
     ) -> Result<impl Iterator<Item = IpAddr>> {
         let host = host.to_string();
         let addrs = time::timeout(timeout, self.0.ipv6_lookup(host)).await??;
-        Ok(addrs.into_iter().map(|ip| IpAddr::V6(ip.0)))
+        Ok(Message::from(addrs)
+            .answers
+            .into_iter()
+            .filter_map(|record| match record.data {
+                RData::AAAA(ip) => Some(IpAddr::V6(ip.0)),
+                _ => None,
+            }))
     }
 
     /// Resolve IPv4 and IPv6 in parallel with a timeout.
@@ -284,10 +285,10 @@ impl From<TokioResolver> for DnsResolver {
 
 /// TXT records returned from [`DnsResolver::lookup_txt`]
 #[derive(Debug, Clone)]
-pub struct TxtLookup(pub(crate) hickory_resolver::lookup::TxtLookup);
+pub struct TxtLookup(pub(crate) hickory_resolver::lookup::Lookup);
 
-impl From<hickory_resolver::lookup::TxtLookup> for TxtLookup {
-    fn from(value: hickory_resolver::lookup::TxtLookup) -> Self {
+impl From<hickory_resolver::lookup::Lookup> for TxtLookup {
+    fn from(value: hickory_resolver::lookup::Lookup) -> Self {
         Self(value)
     }
 }
@@ -298,7 +299,15 @@ impl IntoIterator for TxtLookup {
     type IntoIter = Box<dyn Iterator<Item = TXT>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Box::new(self.0.into_iter().map(TXT))
+        Box::new(
+            Message::from(self.0)
+                .answers
+                .into_iter()
+                .filter_map(|record| match record.data {
+                    RData::TXT(txt) => Some(TXT(txt)),
+                    _ => None,
+                }),
+        )
     }
 }
 
@@ -309,7 +318,7 @@ pub struct TXT(hickory_resolver::proto::rr::rdata::TXT);
 impl TXT {
     /// Returns the raw character strings of this TXT record.
     pub fn txt_data(&self) -> &[Box<[u8]>] {
-        self.0.txt_data()
+        &self.0.txt_data
     }
 }
 

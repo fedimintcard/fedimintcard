@@ -92,3 +92,6 @@ strip = true
 [patch.crates-io]
 iroh = { path = "vendor/iroh-0.35.0" }
 iroh-relay = { path = "vendor/iroh-relay-0.35.0" }
+lockable = { path = "vendor/lockable-0.1.1" }
+mainline = { path = "vendor/mainline-5.4.0" }
+pkarr = { path = "vendor/pkarr-3.10.0" }

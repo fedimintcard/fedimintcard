@@ -46,6 +46,9 @@ COPY LICENSE NOTICE /usr/share/doc/fedimintcard/
 COPY host/vendor/fedimint-mintv2-common/LICENSE /usr/share/doc/fedimintcard/fedimint-mintv2-common.LICENSE
 COPY host/vendor/iroh-0.35.0/LICENSE-MIT /usr/share/doc/fedimintcard/iroh.LICENSE-MIT
 COPY host/vendor/iroh-0.35.0/LICENSE-BSD3 /usr/share/doc/fedimintcard/iroh.LICENSE-BSD3
+COPY host/vendor/lockable-0.1.1/LICENSE-MIT /usr/share/doc/fedimintcard/lockable.LICENSE
+COPY host/vendor/mainline-5.4.0/LICENSE /usr/share/doc/fedimintcard/mainline.LICENSE
+COPY host/vendor/pkarr-3.10.0/LICENSE /usr/share/doc/fedimintcard/pkarr.LICENSE
 RUN card-sidecar till admin --help >/dev/null
 ENV CARD_DATA_DIR=/data TILL_ADMIN_LISTEN=0.0.0.0:9878 TILL_LISTEN=0.0.0.0:9877 TILL_REQUIRE_POS_TOKEN=true
 USER 1000:1000
