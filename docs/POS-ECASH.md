@@ -26,7 +26,8 @@ takes no phone eCash.
 - `client_ref`: the sale's reference. It must be unique per sale across every register of this
   till, and must not be one the app used for a card charge or quote. It can't contain control
   characters.
-- `amount_msat`: the sale's price, 1 to 2^40. **The merchant is credited exactly this amount.**
+- `amount_msat`: the sale price in millisatoshis, from 1 through 2^40.
+- `merchant_pays_fee`: optional boolean, default false. Flash POS sets it to true.
 - `notes`: the eCash, in one of the serializations of the federation's own mint:
   - **mint v1** (most federations, and Fedi): `OOBNotes` as base64 (URL-safe or standard, which
     Fedi and `fedimint-cli` print), or as base32 with the `fedimint` prefix. It may include an
@@ -40,7 +41,9 @@ Unknown fields are refused. The body is at most 1 MiB.
 
 ### The exact amount and the reissue fee
 
-The notes must be worth exactly **`amount_msat` plus the till's reissue fee**. The reissue fee
+With `merchant_pays_fee: true`, the customer supplies notes worth exactly the displayed sale price. The merchant absorbs the mint fee. A paid receipt reports `amount_msat` for the sale, `mint_fee_msat` for the fee and `net_msat` for the amount credited.
+
+With the default fee policy, the notes must cover **`amount_msat` plus the till’s reissue fee**. The reissue fee
 is the federation's fee for spending the notes and issuing their value as the till's own notes.
 The till gets it from the Fedimint client's own quote (`reissue_fee_quote` for v1,
 `receive_fee_quote` for v2), worked out against the till's wallet as it is at that moment. On a
