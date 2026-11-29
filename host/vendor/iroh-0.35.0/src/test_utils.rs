@@ -198,7 +198,7 @@ pub(crate) mod dns_server {
 
     use anyhow::{ensure, Result};
     use hickory_resolver::proto::{
-        op::{header::MessageType, Message},
+        op::{Message, MessageType},
         serialize::binary::BinDecodable,
     };
     use n0_future::future::Boxed as BoxFuture;
@@ -274,9 +274,9 @@ pub(crate) mod dns_server {
 
         async fn handle_datagram(&self, from: SocketAddr, buf: &[u8]) -> Result<()> {
             let packet = Message::from_bytes(buf)?;
-            debug!(queries = ?packet.queries(), %from, "received query");
+            debug!(queries = ?packet.queries, %from, "received query");
             let mut reply = packet.clone();
-            reply.set_message_type(MessageType::Response);
+            reply.metadata.message_type = MessageType::Response;
             self.resolver.resolve(&packet, &mut reply).await?;
             debug!(?reply, %from, "send reply");
             let buf = reply.to_vec()?;
@@ -448,7 +448,7 @@ pub(crate) mod pkarr_dns_state {
             reply: &mut hickory_resolver::proto::op::Message,
             ttl: u32,
         ) -> Result<()> {
-            for query in query.queries() {
+            for query in &query.queries {
                 let domain_name = query.name().to_string();
                 let Some(node_id) = node_id_from_domain_name(&domain_name) else {
                     continue;

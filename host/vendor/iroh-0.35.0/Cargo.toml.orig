@@ -105,7 +105,7 @@ parse-size = { version = "=1.0.0", optional = true } # pinned version to avoid b
 
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-hickory-resolver = "0.25.1"
+hickory-resolver = { version = "0.26.2", default-features = false, features = ["tokio"] }
 igd-next = { version = "0.16", features = ["aio_tokio"] }
 netdev = { version = "0.31.0" }
 portmapper = { version = "0.5.0", default-features = false }

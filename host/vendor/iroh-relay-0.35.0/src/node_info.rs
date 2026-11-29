@@ -42,7 +42,7 @@ use std::{
 
 use anyhow::{anyhow, Result};
 #[cfg(not(wasm_browser))]
-use hickory_resolver::{proto::ProtoError, Name};
+use hickory_resolver::proto::{rr::Name, ProtoError};
 use iroh_base::{NodeAddr, NodeId, RelayUrl, SecretKey};
 #[cfg(not(wasm_browser))]
 use tracing::warn;
@@ -548,15 +548,15 @@ impl<T: FromStr + Display + Hash + Ord> TxtAttrs<T> {
         let queried_node_id = node_id_from_hickory_name(lookup.0.query().name())
             .ok_or_else(|| anyhow!("invalid DNS answer: not a query for _iroh.z32encodedpubkey"))?;
 
-        let strings = lookup.0.as_lookup().record_iter().filter_map(|record| {
-            match node_id_from_hickory_name(record.name()) {
+        let strings = lookup.0.answers().iter().filter_map(|record| {
+            match node_id_from_hickory_name(&record.name) {
                 // Filter out only TXT record answers that match the node_id we searched for.
-                Some(n) if n == queried_node_id => match record.data().as_txt() {
-                    Some(txt) => Some(txt.to_string()),
-                    None => {
+                Some(n) if n == queried_node_id => match &record.data {
+                    hickory_resolver::proto::rr::RData::TXT(txt) => Some(txt.to_string()),
+                    _ => {
                         warn!(
                             ?queried_node_id,
-                            data = ?record.data(),
+                            data = ?record.data,
                             "unexpected record type for DNS discovery query"
                         );
                         None
@@ -573,7 +573,7 @@ impl<T: FromStr + Display + Hash + Ord> TxtAttrs<T> {
                 None => {
                     warn!(
                         ?queried_node_id,
-                        name = ?record.name(),
+                        name = ?record.name,
                         "unexpected answer record name for DNS query"
                     );
                     None
@@ -631,7 +631,7 @@ fn node_domain(node_id: &NodeId, origin: &str) -> Result<Name> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, str::FromStr, sync::Arc};
+    use std::{collections::BTreeSet, str::FromStr};
 
     use hickory_resolver::{
         lookup::Lookup,
@@ -639,10 +639,9 @@ mod tests {
             op::Query,
             rr::{
                 rdata::{A, TXT},
-                RData, Record, RecordType,
+                Name, RData, Record, RecordType,
             },
         },
-        Name,
     };
     use iroh_base::{NodeId, SecretKey};
     use testresult::TestResult;
@@ -736,8 +735,7 @@ mod tests {
                 ])),
             ),
         ];
-        let lookup = Lookup::new_with_max_ttl(query, Arc::new(records));
-        let lookup = hickory_resolver::lookup::TxtLookup::from(lookup);
+        let lookup = Lookup::new_with_max_ttl(query, records);
 
         let node_info = NodeInfo::from_txt_lookup(lookup.into())?;
 
