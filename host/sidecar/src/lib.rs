@@ -11,6 +11,7 @@ pub mod pay;
 pub mod payout;
 pub mod pool;
 pub mod pos;
+pub mod pos_ecash;
 pub mod relay;
 pub mod sales;
 pub mod shares;

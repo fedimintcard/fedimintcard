@@ -89,6 +89,10 @@ pub struct PendingTx {
     /// Consensus encoding of the signed transaction. Resubmitting it is idempotent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_hex: Option<String>,
+    /// Unsigned transaction and approval that a quoted online charge interrupted inside SIGN
+    /// must finish. Only a repeat of that quote with the original card may sign this transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted_signing: Option<QuotedSigning>,
     /// Set (and saved) immediately before the first submission. If false after a restart the
     /// transaction never left this machine and the group is abandoned.
     #[serde(default)]
@@ -122,6 +126,12 @@ pub struct PendingTx {
     pub spent: Vec<(u8, u64)>,
     #[serde(default)]
     pub change: Vec<(u8, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotedSigning {
+    pub quote_id: String,
+    pub unsigned_hex: String,
 }
 
 /// Cross-file journal for the interval between the Fedimint operation commit and the card file's txid save.

@@ -18,6 +18,8 @@
 //! that admits the job and cleared by the actor when the job is finished, so a client that
 //! disconnects mid-charge cannot let a second charge start while the first is in flight.
 
+pub(crate) mod quoted;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -411,6 +413,11 @@ pub type CardOpener = Box<dyn Fn() -> Result<Box<dyn Card>>>;
 // ------------------------------------------------------------------ jobs and the actor
 
 enum Job {
+    Quoted {
+        req: quoted::Request,
+        link: Link,
+        reply: oneshot::Sender<Reply>,
+    },
     /// `pin` is the holder's, typed at the till. Never logged, stored or sent to ops.
     /// `link`: the POS phone's card link (`X-Card-Link`), used instead of the opener.
     /// `online_only`: never take it offline (a pay's charge: paying an invoice needs the
@@ -477,6 +484,7 @@ enum Job {
 #[derive(Clone)]
 pub struct TillHandle {
     tx: mpsc::Sender<Job>,
+    data_dir: PathBuf,
     busy: Arc<AtomicBool>,
     /// The `client_ref` of the job that holds the busy flag, if it has one.
     inflight: Arc<Mutex<Option<String>>>,
@@ -494,6 +502,7 @@ pub struct TillHandle {
     links: Arc<Links>,
     /// The POS token: with one, `/v1/*` needs it as a bearer (from loopback too, if set so).
     pos_auth: crate::pos::PosAuth,
+    pub(crate) sweep_admin: Option<crate::admin::AdminState>,
     /// Top-ups by Lightning ([`Self::with_topups`]); without them the top-up routes answer 503.
     topups: Option<Arc<Topups>>,
     /// Offline charges ([`Self::with_offline`]); shared with the actor.
@@ -502,6 +511,8 @@ pub struct TillHandle {
     headers: Option<Arc<crate::clock::Headers>>,
     /// Invoices paid with a card ([`Self::with_pays`]); without them the pay routes answer 503.
     pays: Option<Arc<crate::pay::Pays>>,
+    /// Phone eCash payments ([`Self::with_ecash`]); without them `/pos/ecash/*` answers 503.
+    ecash: Option<Arc<crate::pos_ecash::Receipts>>,
 }
 
 /// The till's offline charges, once [`TillHandle::with_offline`] set them.
@@ -535,6 +546,22 @@ impl TillHandle {
     /// The pays, once [`Self::with_pays`] set them.
     pub fn pays(&self) -> Option<Arc<crate::pay::Pays>> {
         self.pays.clone()
+    }
+
+    /// Take phone eCash (`/pos/ecash/*`, [`crate::pos_ecash`]) into this till's wallet, its sales
+    /// into this till's ledger.
+    pub fn with_ecash(mut self) -> Self {
+        self.ecash = Some(crate::pos_ecash::Receipts::new(&self.data_dir, self.wallet.clone(), self.sales.clone()));
+        self
+    }
+
+    /// The phone eCash receipts, once [`Self::with_ecash`] set them.
+    pub fn ecash(&self) -> Option<Arc<crate::pos_ecash::Receipts>> {
+        self.ecash.clone()
+    }
+
+    pub(crate) fn pos_auth(&self) -> &crate::pos::PosAuth {
+        &self.pos_auth
     }
 
     pub(crate) fn topups(&self) -> Option<Arc<Topups>> {
@@ -687,6 +714,7 @@ pub async fn new_with_conn(
     let offline: SharedOffline = Arc::new(Mutex::new(None));
     let handle = TillHandle {
         tx,
+        data_dir: cw.store.path().parent().map(Path::to_owned).unwrap_or_default(),
         busy: busy.clone(),
         inflight: inflight.clone(),
         pending_refs: pending_refs.clone(),
@@ -697,10 +725,12 @@ pub async fn new_with_conn(
         conn: conn.clone(),
         links: Arc::new(Links::default()),
         pos_auth: crate::pos::PosAuth::default(),
+        sweep_admin: None,
         topups: None,
         offline: offline.clone(),
         headers: None,
         pays: None,
+        ecash: None,
     };
     (handle, actor(cw, rx, busy, inflight, pending_refs, sales, opener, conn, offline))
 }
@@ -745,6 +775,18 @@ async fn actor(
                     _ => Reply::ok(json!({"ok": true, "reported": [], "settled": [], "double_spent": [], "refused": [], "errors": []})),
                 };
                 (reply, r)
+            }
+            Job::Quoted { req, link, reply } => {
+                let r = quoted::run(&mut cw, ops.as_ref(), &opener, &link, &sales, &dir, req).await;
+                (reply, r)
+            }
+            Job::Charge { client_ref: Some(ref c), reply, .. } if quoted::reserved(&dir, c) => {
+                (reply, Reply::fail(409, "quote_required", "confirm this reference with the quoted payment endpoint"))
+            }
+            // Checked here too, after admission set `inflight`: a phone eCash receipt written
+            // before this point is seen, and one written after sees this charge in flight.
+            Job::Charge { client_ref: Some(ref c), reply, .. } if crate::pos_ecash::reserved(&dir, c) => {
+                (reply, crate::pos_ecash::reserved_reply())
             }
             Job::Charge { price, client_ref, pin, link, online_only, reply } => {
                 let r = match on_card(|| open_for(&opener, link.as_ref())) {
@@ -1354,7 +1396,7 @@ async fn offline_charge(
         Ok(saved) => rec = saved,
         Err(e) => rec.warnings.push(format!("sale not recorded in sales.json: {e:#}")),
     }
-    let mut body = charge_body(&rec, &rec.warnings, rec.duration_ms);
+    let mut body = charge_body(&sales.lock().unwrap(), &rec, &rec.warnings, rec.duration_ms);
     body["fee_margin_msat"] = json!(taken.fee_margin_msat);
     Reply::ok(body)
 }
@@ -1535,8 +1577,12 @@ fn balance_reply(r: &BalanceReport) -> Reply {
     }))
 }
 
-fn charge_body(s: &SaleRec, warnings: &[String], duration_ms: u64) -> Value {
+fn charge_body(sales: &SalesStore, s: &SaleRec, warnings: &[String], duration_ms: u64) -> Value {
     let mut b = charge_body_plain(s, warnings, duration_ms);
+    if let Some(credit) = sales.file.wallet_credits.get(&s.txid) {
+        b["wallet_credit_msat"] = json!(credit.wallet_credit_msat);
+        b["received_msat"] = json!(credit.notes_msat);
+    }
     if s.offline {
         b["offline"] = json!(true);
     }
@@ -1583,7 +1629,7 @@ fn replay(sales: &Mutex<SalesStore>, client_ref: Option<&str>, price: u64) -> Op
     if rec.price_msat != price {
         return Some(conflict_reply(client_ref?, rec.price_msat, price));
     }
-    Some(Reply::ok(charge_body(&rec, &rec.warnings, rec.duration_ms)))
+    Some(Reply::ok(charge_body(&sales.lock().unwrap(), &rec, &rec.warnings, rec.duration_ms)))
 }
 
 fn undecided_reply(txid: Option<&str>) -> Reply {
@@ -1622,6 +1668,8 @@ fn sale_from(p: &PromotedSale) -> SaleRec {
 /// Make every resolution of a transaction that carries a `client_ref` write its sale to
 /// `sales.json` before the link in `card_state.json` is removed.
 pub fn ensure_hook(cw: &mut CardWallet, sales: &Arc<Mutex<SalesStore>>) {
+    let credits = sales.clone();
+    cw.on_wallet_credit = Some(Box::new(move |txid, face, net| credits.lock().unwrap().record_wallet_credit(txid, face, net)));
     let sales = sales.clone();
     cw.on_promote = Some(Box::new(move |p| sales.lock().unwrap().append(sale_from(p)).map(|_| ())));
 }
@@ -1668,7 +1716,7 @@ pub async fn settle(cw: &mut CardWallet, client_ref: &str, price: u64, sales: &A
             }
             Err(_) => sale_from(&sale), // held in memory by the store; the tombstone stays
         };
-        return Some(Reply::ok(charge_body(&rec, &rec.warnings, rec.duration_ms)));
+        return Some(Reply::ok(charge_body(&sales.lock().unwrap(), &rec, &rec.warnings, rec.duration_ms)));
     }
     let pending = cw.pending_for_ref(client_ref)?.clone();
     if pending.price_msat != price {
@@ -1707,7 +1755,7 @@ pub async fn settle(cw: &mut CardWallet, client_ref: &str, price: u64, sales: &A
                 Ok(r) => r,
                 Err(_) => sale_from(&sale), // held in memory by the store; replays still work
             };
-            Some(Reply::ok(charge_body(&rec, &rec.warnings, rec.duration_ms)))
+            Some(Reply::ok(charge_body(&sales.lock().unwrap(), &rec, &rec.warnings, rec.duration_ms)))
         }
         // Still unknown: never a fresh spend.
         Some(p) => Some(undecided_reply(Some(&p.txid))),
@@ -1735,15 +1783,35 @@ pub async fn charge_with_card(
     sales: &Arc<Mutex<SalesStore>>,
     short_id: Option<String>,
 ) -> ChargeResponse {
+    charge_with_approval(cw, price, client_ref, sales, short_id, None).await
+}
+
+async fn charge_with_approval(
+    cw: &mut CardWallet,
+    price: u64,
+    client_ref: Option<String>,
+    sales: &Arc<Mutex<SalesStore>>,
+    short_id: Option<String>,
+    approval: Option<&quoted::Approval>,
+) -> ChargeResponse {
     if let Some(bad) = validate_price(price) {
         return bad;
     }
     ensure_hook(cw, sales);
-    if let Some(c) = client_ref.as_deref()
-        && let Some(r) = settle(cw, c, price, sales).await
-    {
-        sync_sales(cw, sales);
-        return r;
+    if let Some(c) = client_ref.as_deref() {
+        if approval.is_some() {
+            // The quoted route handles replay after checking the quote and transaction
+            // digest. A newly attached registry record is never evidence of this approval.
+            if cw.pending_for_ref(c).is_some()
+                || cw.store.state.tombstones.iter().any(|t| t.client_ref == c)
+                || sales.lock().unwrap().find_ref(c).is_some()
+            {
+                return Reply::fail(409, "conflict", "recover the sale already recorded under this reference");
+            }
+        } else if let Some(r) = settle(cw, c, price, sales).await {
+            sync_sales(cw, sales);
+            return r;
+        }
     }
     if let Err(e) = cw.verify_card() {
         return error_reply(&e);
@@ -1753,12 +1821,15 @@ pub async fn charge_with_card(
         cw.card_tick();
     }
     let started = Instant::now();
-    let result = cw.spend_ref(price, client_ref.as_deref()).await;
+    let result = cw.spend_authorized(price, client_ref.as_deref(), approval).await;
     // Whatever happened, recovered ecash is never part of an API answer (it is in cashouts.log).
     cw.recovered_cashouts.clear();
     let r: SpendReport = match result {
         Ok(r) => r,
         Err(e) => {
+            if let Some(reason) = e.downcast_ref::<quoted::Changed>() {
+                return reason.reply();
+            }
             tracing::warn!("charge of {price} msat failed: {e:#}");
             sync_sales(cw, sales);
             return error_reply(&e);
@@ -1790,7 +1861,7 @@ pub async fn charge_with_card(
         Err(e) => rec.warnings.push(format!("sale not recorded in sales.json: {e:#}")),
     }
     sync_sales(cw, sales);
-    Reply::ok(charge_body(&rec, &rec.warnings, rec.duration_ms))
+    Reply::ok(charge_body(&sales.lock().unwrap(), &rec, &rec.warnings, rec.duration_ms))
 }
 
 // ------------------------------------------------------------------ HTTP
@@ -1798,9 +1869,13 @@ pub async fn charge_with_card(
 pub fn router(h: TillHandle) -> Router {
     let auth = h.pos_auth.clone();
     Router::new()
+        .route("/v1/flash-sweeps", post(crate::payout::flash::pos_control))
+        .route("/v1/register-sweeps", post(crate::payout::register::pos_control))
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/charge", post(charge))
+        .route("/v1/charge/quote", post(quoted::quote))
+        .route("/v1/charge/confirm", post(quoted::confirm))
         .route("/v1/sales", get(sales_list))
         .route("/v1/card/balance", post(card_balance))
         .route("/v1/cards/precheck", post(cards_precheck))
@@ -1821,6 +1896,12 @@ pub fn router(h: TillHandle) -> Router {
             "/v1/offline/charges",
             post(crate::pos::offline_charges).layer(axum::extract::DefaultBodyLimit::max(crate::pos::MAX_CHARGES_BODY)),
         )
+        // Phone eCash (docs/POS-ECASH.md): the POS bearer is checked by the handlers themselves.
+        .route(
+            "/pos/ecash/receive",
+            post(crate::pos_ecash::receive).layer(axum::extract::DefaultBodyLimit::max(crate::pos_ecash::MAX_BODY)),
+        )
+        .route("/pos/ecash/status/{client_ref}", get(crate::pos_ecash::status))
         .with_state(h)
         .layer(axum::middleware::from_fn_with_state(auth, crate::pos::auth))
 }
@@ -1949,6 +2030,13 @@ async fn charge_on(h: &TillHandle, link: Option<Link>, body: Bytes) -> Reply {
     // Checked here, so a malformed PIN never reaches the card and costs no try. Never echoed.
     if req.pin.as_deref().is_some_and(|p| !(PIN_MIN..=PIN_MAX).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_digit())) {
         return Reply::fail(400, "bad_request", format!("pin must be {PIN_MIN} to {PIN_MAX} digits"));
+    }
+    if req.client_ref.as_deref().is_some_and(|c| quoted::reserved(&h.data_dir, c)) {
+        return Reply::fail(409, "quote_required", "confirm this reference with the quoted payment endpoint");
+    }
+    // A phone eCash sale's reference is never charged to a card, not even replayed as one.
+    if req.client_ref.as_deref().is_some_and(|c| crate::pos_ecash::reserved(&h.data_dir, c)) {
+        return crate::pos_ecash::reserved_reply();
     }
     // A repeat of a finished sale needs neither the card nor the busy flag.
     if let Some(r) = replay(&h.sales, req.client_ref.as_deref(), price) {
@@ -2314,9 +2402,11 @@ pub(crate) async fn sales_list(State(h): State<TillHandle>) -> Reply {
         .sales
         .iter()
         .map(|r| {
+            let settled = s.file.wallet_credits.get(&r.txid);
             json!({
                 "id": r.id, "ts_unix_ms": r.ts_unix_ms, "price_msat": r.price_msat,
-                "received_msat": r.received_msat, "overpaid_msat": r.overpaid_msat,
+                "received_msat": settled.map_or(r.received_msat, |c| c.notes_msat), "overpaid_msat": r.overpaid_msat,
+                "wallet_credit_msat": settled.map(|c| c.wallet_credit_msat), "rejected": r.rejected,
                 "fees_msat": r.fees_msat, "txid": r.txid, "inputs": r.inputs,
                 "change": r.change, "client_ref": r.client_ref,
                 "offline": r.offline, "double_spent": r.double_spent,
@@ -2327,7 +2417,7 @@ pub(crate) async fn sales_list(State(h): State<TillHandle>) -> Reply {
     Reply::ok(json!({
         "count": s.file.sales.len(),
         "total_price_msat": s.file.sales.iter().map(|r| r.price_msat).sum::<u64>(),
-        "total_received_msat": s.file.sales.iter().map(|r| r.received_msat).sum::<u64>(),
+        "total_received_msat": s.file.sales.iter().map(|r| s.file.wallet_credits.get(&r.txid).map_or(r.received_msat, |c| c.notes_msat)).sum::<u64>(),
         "sales": list,
     }))
 }
@@ -2543,6 +2633,10 @@ pub(crate) async fn serve_managed(
         None => handle,
     };
     let sweeper = handle.pays().is_some().then(|| crate::pay::spawn_sweeper(handle.clone()));
+    // Phone eCash (`/pos/ecash/*`): receipts a restart or a silent phone left open are finished in
+    // the background, so their sales are recorded.
+    let handle = handle.with_ecash();
+    let ecash_resolver = handle.ecash().map(crate::pos_ecash::spawn_resolver);
     let (auth, handle) = match pos_token {
         Some(t) if require_pos_token => ("POS token required on every request", handle.with_pos_token_everywhere(t)),
         Some(t) => ("POS token required off loopback", handle.with_pos_token(Some(t))),
@@ -2551,7 +2645,8 @@ pub(crate) async fn serve_managed(
     // A token with the pay scope only (`till pair --scope pay`).
     let pay_token = crate::pos::read_pay_token(&dir)?;
     let scoped = if pay_token.is_some() { "; a pay-scope token too" } else { "" };
-    let handle = handle.with_pay_token(pay_token);
+    let mut handle = handle.with_pay_token(pay_token);
+    handle.sweep_admin = admin.clone();
     eprintln!("till service listening on http://{} (card relay {relay}; {auth}{scoped})", listener.local_addr()?);
     // Ctrl-C, or SIGTERM from a service manager (StartOS, systemd): stop taking requests and
     // let the ones in flight finish.
@@ -2575,6 +2670,9 @@ pub(crate) async fn serve_managed(
         sender.abort();
         if let Some(s) = &sweeper {
             s.abort();
+        }
+        if let Some(e) = &ecash_resolver {
+            e.abort();
         }
         r
     };

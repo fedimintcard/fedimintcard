@@ -694,3 +694,6 @@ async fn a_split_keyed_card_is_keyed_by_the_till_at_the_taps_that_need_slots() -
     assert_eq!(unkeyed(&s), want, "{s}");
     Ok(())
 }
+
+#[path = "ops_till/quoted_payments.rs"]
+mod quoted_payments;

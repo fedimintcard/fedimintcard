@@ -2,9 +2,11 @@
 
 mod fee_inclusive;
 mod mint;
+mod receive;
 mod topup_costs;
 pub use fedimint_card_pos_core::mint::MintVersion;
 pub use mint::{CardMintConfig, MintUnavailable, UnsupportedMint, encode_v2_ecash};
+pub use receive::{CheckedNotes, ReceiveOutcome, ReceiveRefusal, note_text, v1_reissue_operation_id};
 
 pub mod pay;
 pub use pay::WalletPay;
@@ -240,6 +242,7 @@ pub const SURPLUS_MIN_VERSION: CoreConsensusVersion = CoreConsensusVersion::new(
 #[derive(Debug, Clone, Copy)]
 pub struct Imported {
     pub face: Amount,
+    pub wallet_credit_msat: Option<u64>,
     /// Federation fees the wallet paid for the reissue, as reported by the client.
     pub fee_msat: u64,
     /// The notes had been reissued before: nothing to do.
@@ -371,6 +374,12 @@ impl Wallet {
     pub async fn operation_fees_msat(&self, operation_id: &str) -> Result<Option<u64>> {
         let bytes: [u8; 32] = hex::decode(operation_id.trim()).ok().and_then(|b| b.try_into().ok()).context("not an operation id")?;
         Ok(self.client.get_operation_fees(OperationId(bytes)).await.ok().flatten().map(|a| a.get_bitcoin().msats))
+    }
+
+    /// Read the final operation fee (including unrepresentable change) for a receipt.
+    async fn final_reissue_fee_msat(&self, op: OperationId) -> Option<u64> {
+        tokio::time::timeout(Duration::from_secs(10), self.client.await_no_active_states(op)).await.ok()?;
+        self.client.get_operation_fees(op).await.ok().flatten().map(|fees| fees.get_bitcoin().msats)
     }
 
     /// Join the federation behind `invite` (first run). Creates the mnemonic file if missing.
@@ -744,7 +753,7 @@ impl Wallet {
         let op = match mint.reissue_external_notes(oob, ()).await {
             Ok(op) => op,
             Err(ReissueExternalNotesError::AlreadyReissued) => {
-                return Ok(Imported { face, fee_msat: 0, already: true });
+                return Ok(Imported { face, fee_msat: 0, wallet_credit_msat: None, already: true });
             }
             Err(e) => return Err(e.into()),
         };
@@ -760,8 +769,13 @@ impl Wallet {
             bail!("reissue stream ended early")
         };
         tokio::time::timeout(Duration::from_secs(120), wait).await.context("reissue timed out")??;
-        let fee_msat = self.client.get_operation_fees(op).await.ok().flatten().map(|a| a.get_bitcoin().msats).unwrap_or(0);
-        Ok(Imported { face, fee_msat, already: false })
+        let fees = self.final_reissue_fee_msat(op).await;
+        let wallet_credit_msat = fees.and_then(|fee| face.msats.checked_sub(fee));
+        let fee_msat = match fees {
+            Some(fee) => fee,
+            None => self.client.get_operation_fees(op).await.ok().flatten().map(|a| a.get_bitcoin().msats).unwrap_or(0),
+        };
+        Ok(Imported { face, fee_msat, wallet_credit_msat, already: false })
     }
 
     /// `ecash export`: take notes worth exactly `amount_msat` out of the wallet with the stock

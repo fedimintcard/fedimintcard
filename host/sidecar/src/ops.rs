@@ -193,7 +193,7 @@ pub struct RemoteState {
 }
 
 impl RemoteState {
-    fn belongs_to(&self, federation: &str, mint: crate::wallet::MintVersion) -> bool {
+    pub(crate) fn belongs_to(&self, federation: &str, mint: crate::wallet::MintVersion) -> bool {
         self.mint_version == mint
             && match &self.federation_id {
                 Some(id) => id == federation,
@@ -1790,11 +1790,18 @@ pub fn merge_checked(st: &mut CardState, remote: &RemoteState, cert_key: Option<
     // A signature this till already holds is kept if ops's copy lacks it.
     let held: std::collections::HashMap<String, String> =
         st.notes.iter().filter_map(|n| Some((n.nonce.clone(), n.reg_sig.clone()?))).collect();
+    // A quoted charge can stop between the durable local checkpoint and the registry's
+    // first receipt of its intent. Keep the original output keys across this refresh.
+    let signing: HashSet<&str> = st.pending_txs.iter().filter(|p| p.quoted_signing.is_some()).map(|p| p.txid.as_str()).collect();
     let kept: Vec<NoteRec> = st
         .notes
         .drain(..)
         .filter(|n| !theirs.contains(n.nonce.as_str()))
-        .filter(|n| matches!(n.status, NoteStatus::Spent | NoteStatus::Dead) || loading.contains(&n.nonce))
+        .filter(|n| {
+            matches!(n.status, NoteStatus::Spent | NoteStatus::Dead)
+                || loading.contains(&n.nonce)
+                || (n.status == NoteStatus::Pending && n.txid.as_deref().is_some_and(|id| signing.contains(id)))
+        })
         .collect();
     st.notes = remote
         .notes

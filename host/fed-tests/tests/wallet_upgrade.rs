@@ -401,3 +401,90 @@ async fn v2_payout_recovers_the_export_after_making_change_and_settles_each_recl
     })
     .await?
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_v2_receive_survives_restart_and_retry_with_one_net_credit() -> Result<()> {
+    use fedimint_card_sidecar::wallet::ReceiveOutcome;
+
+    let fed = federation(v2_fixtures(true)).await?;
+    let directory = tempfile::tempdir()?;
+    tokio::time::timeout(STEP * 2, async {
+        let sender = funded_client(&fed).await?;
+        let mint = sender.get_first_module::<fedimint_mintv2_client::MintClientModule>()?;
+        let (_, cash) = mint.send(Amount::from_msats(TEST_MSAT), serde_json::Value::Null, true).await?;
+        let encoded = encode_prefixed(FEDIMINT_PREFIX, &cash);
+        let till = Wallet::join(directory.path(), &fed.invite_code().to_string()).await?;
+        let notes = till.check_phone_notes(&encoded).map_err(|e| anyhow::anyhow!(e.code))?;
+        let fee = till.phone_receive_fee_msat(&notes).await?;
+        ensure!(fee > 0 && fee < TEST_MSAT);
+        let expected = TEST_MSAT - fee;
+        let original_op = notes.operation_id;
+        let op = till.submit_phone_receive(notes, "private-test-phone-sale").await?;
+        ensure!(op == original_op);
+        close(till).await?;
+
+        let till = Wallet::open(directory.path()).await?;
+        ensure!(till.operation_known(op).await);
+        ensure!(matches!(till.phone_receive_outcome(op, STEP).await?, ReceiveOutcome::Credited { .. }));
+        wait_balance(&till, expected).await?;
+        let again = till.check_phone_notes(&encoded).map_err(|e| anyhow::anyhow!(e.code))?;
+        ensure!(till.submit_phone_receive(again, "private-test-phone-sale").await? == op);
+        ensure!(till.balance_msat().await? == expected);
+        close(till).await
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_v2_register_refresh_only_credits_once() -> Result<()> {
+    use fedimint_card_sidecar::{pos_ecash::Receipts, sales::SalesStore};
+    use std::sync::Mutex;
+
+    let fed = federation(v2_fixtures(true)).await?;
+    let dir = tempfile::tempdir()?;
+    let sale_path = dir.path().join("sales.json");
+    let reference = "phone-field-fixture";
+    tokio::time::timeout(STEP * 2, async {
+        let customer = funded_client(&fed).await?;
+        let mint = customer.get_first_module::<fedimint_mintv2_client::MintClientModule>()?;
+        let (_, cash) = mint.send(Amount::from_msats(TEST_MSAT), serde_json::Value::Null, true).await?;
+        let encoded = encode_prefixed(FEDIMINT_PREFIX, &cash);
+        let wallet = Wallet::join(dir.path(), &fed.invite_code().to_string()).await?;
+        let notes = wallet.check_phone_notes(&encoded).map_err(|e| anyhow::anyhow!(e.code))?;
+        let fee = wallet.phone_receive_fee_msat(&notes).await?;
+        let price = notes.face_msat;
+        let net = price.checked_sub(fee).context("net amount")?;
+        let sales = Arc::new(Mutex::new(SalesStore::open(&sale_path)?));
+        let pos = Receipts::new(dir.path(), wallet.clone(), sales.clone());
+        let refused = pos.receive(None, reference.into(), price + 1, &encoded, true).await;
+        ensure!(refused.body["error"] == "amount_mismatch" && pos.load(reference)?.is_none());
+        let receipt = pos.receive(None, reference.into(), price, &encoded, true).await;
+        ensure!([200, 202].contains(&receipt.status), "accepted receipt status {}", receipt.status);
+        let paid = pos.status_of(reference, STEP).await;
+        ensure!(paid.body["status"] == "paid", "register status: {}", paid.body["status"]);
+        let stored = pos.load(reference)?.context("stored paid receipt")?;
+        ensure!(stored.received_msat == Some(net), "credit {:?}, priced {price}, quoted {fee}", stored.received_msat);
+        wait_balance(&wallet, net).await?;
+        ensure!(paid.body["amount_msat"] == price && paid.body["mint_fee_msat"] == fee && paid.body["net_msat"] == net);
+        drop(pos);
+        drop(sales);
+        close(wallet).await?;
+
+        let wallet = Wallet::open(dir.path()).await?;
+        let sales = Arc::new(Mutex::new(SalesStore::open(&sale_path)?));
+        let pos = Receipts::new(dir.path(), wallet.clone(), sales.clone());
+        let replay = pos.receive(None, reference.into(), price, &encoded, true).await;
+        ensure!(replay.body == paid.body && pos.status_of(reference, STEP).await.body == paid.body);
+        ensure!(wallet.balance_msat().await? == net);
+        {
+            let store = sales.lock().unwrap();
+            ensure!(store.file.sales.len() == 1);
+            let row = &store.file.sales[0];
+            ensure!(row.received_msat == net && row.price_msat == price && row.fees_msat == fee);
+        }
+        println!("FIELD_MINT_V2 face={} fee={} credit={} receipts=1", notes.face_msat, fee, net);
+        drop(pos);
+        close(wallet).await
+    })
+    .await?
+}

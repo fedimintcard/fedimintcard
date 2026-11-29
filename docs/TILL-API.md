@@ -276,6 +276,16 @@ in the queue (null when there is none).
 
 `card_relay_ok` means the phone relay answered `/health`; it does not mean a card is present.
 
+## Quoted card sales
+
+A paired Flash POS takes a quoted sale in two taps. Both requests use the POS bearer and the current tap’s `X-Card-Link`. The till must be online.
+
+1. Call `POST /v1/charge/quote` with `price_msat` and a unique `client_ref`. This reads the card without asking for its PIN or signing a payment. A successful response includes `quote_id`, `price_msat`, `overpaid_msat`, `fees_msat` and `debit_msat`. Display the full card debit before requesting approval. It equals the price plus the extra paid to the till and the federation transaction fees.
+2. Once the holder approves, tap the same card and call `POST /v1/charge/confirm` with the original `client_ref`, `quote_id`, `price_msat`, `debit_msat` and the holder’s `pin`. The till checks the card and the full terms again before signing. A new authorization must start within five minutes of the quote. Changed or expired terms require another quote and approval.
+3. On success, show the sale receipt. If a tap is interrupted or the reply is lost, check the paired till’s sales for the original reference. To resume, send the same confirmation with the same card. An interrupted signature is recovered against the original transaction. Another confirmation of a settled sale returns its original receipt. Keep the reference while settlement is uncertain. The legacy charge endpoint is not a recovery path for a quoted sale.
+
+For example, a 2,000 msat sale with 1,936 msat of overpayment and 160 msat of transaction fees requires approval for **4,096 msat**. The sale outputs for the till total 3,936 msat. The wallet can incur a separate fee when it exchanges those outputs for its own notes.
+
 ## POST /v1/charge
 Body: `{"price_msat":N,"client_ref":"<optional string, e.g. a UUID>","pin":"<optional, 4-8 digits>"}`.
 `pin` is the holder's, typed on the till's screen; the card verifies it in the selection that
