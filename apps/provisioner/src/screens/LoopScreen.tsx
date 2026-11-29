@@ -35,9 +35,10 @@
  * registry or a log.
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Platform, ScrollView, StyleSheet, Text, View} from 'react-native';
 
 import {CardFigure} from '../CardFigure';
+import {InstallScanScreen} from './InstallScanScreen';
 
 import {fromHex, toHex} from '../cardkit';
 import {checkHeader} from '../header';
@@ -275,7 +276,11 @@ export function LoopScreen({
             attemptedPin: chip => attempted.forChip(chip),
             onPinWait: seconds => {
               waited = true;
-              setLine(WAIT.hold(seconds));
+              if (!cancelled.current) {
+                const message = WAIT.hold(seconds);
+                setLine(message);
+                setCardMessage(message);
+              }
             },
             onChip: chip => {
               chipSeen = chip;
@@ -295,9 +300,7 @@ export function LoopScreen({
                 return;
               }
               if (event.type === 'phase') {
-                phase = foldedPhase(event.phase);
-                actions.setLoop({phase, loadProgress: null});
-                setLine(phaseMessage(event.phase));
+                enter(foldedPhase(event.phase), phaseMessage(event.phase));
               } else if (event.type === 'block') {
                 phase = 'load';
                 actions.setLoop({
@@ -515,19 +518,29 @@ export function LoopScreen({
           ? LOOP.tryNext
           : line ?? LOOP.tap;
 
+  const stopScan = () => {
+    cancelled.current = true;
+    abort.current?.abort();
+    setLine(LOOP.stopping);
+  };
+
+  if (Platform.OS === 'ios' && busy && loop?.cardActive) {
+    return (
+      <InstallScanScreen
+        card={figureCard}
+        total={config.count}
+        status={status}
+        fill={figureFill}
+        onStop={stopScan}
+      />
+    );
+  }
+
   return (
     <Screen
       title={LOOP.title}
       headerRight={busy ? undefined : <GearButton onPress={onSettings} />}
-      onStop={
-        busy
-          ? () => {
-              cancelled.current = true;
-              abort.current?.abort();
-              setLine(LOOP.stopping);
-            }
-          : undefined
-      }>
+      onStop={busy ? stopScan : undefined}>
       <ScrollView contentContainerStyle={local.scroll} testID="loop-scroll">
         {/* The counter is the screen's headline: the batch's own denominator,
             with the run's real progress under it. */}

@@ -114,10 +114,12 @@ function Face({id}: {id: string}) {
 export function CardFigure({
   fill,
   state,
+  width = W,
 }: {
   /** 0..1 of the write done; 1 = written. */
   fill: number;
   state: FigureState;
+  width?: number;
 }) {
   const t = useTheme();
   const s = styles(t);
@@ -130,23 +132,24 @@ export function CardFigure({
         ? t.accent
         : t.line;
   const swept = Math.max(0, Math.min(1, fill));
+  const height = width * H / W;
 
   return (
     <View
-      style={[s.box, {borderColor: border, width: W, height: H}]}
+      style={[s.box, {borderColor: border, width, height}]}
       accessible
       accessibilityRole="image"
       accessibilityLabel={`Card ${Math.round(swept * 100)} percent written`}>
       {/* the unwritten card: the face at ghost opacity */}
-      <Svg width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
+      <Svg width={width} height={height} viewBox={`0 0 ${W} ${H}`}>
         <G opacity={ghost}>
           <Face id="ghost" />
         </G>
       </Svg>
       {/* the written sweep: the same face at full ink, clipped to the write */}
       {swept > 0 ? (
-        <View style={[s.sweep, {width: W * swept, height: H}]}>
-          <Svg width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
+        <View style={[s.sweep, {width: width * swept, height}]}>
+          <Svg width={width} height={height} viewBox={`0 0 ${W} ${H}`}>
             <Face id="ink" />
           </Svg>
         </View>

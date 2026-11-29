@@ -1,6 +1,7 @@
 import React from 'react';
 import TestRenderer, {act} from 'react-test-renderer';
 
+import {BatchPinProvider, PinRevealProvider, useBatchPin, usePinReveal} from './pin';
 import {StoreProvider, useStore, type StoreApi, type StoreShape} from './store';
 
 function fakeApi(origin: string): StoreApi {
@@ -53,4 +54,52 @@ describe('switching registry', () => {
     });
     expect(seen!.signedIn).toBe(false);
   });
+});
+
+it.each(['sign out', 'switch registry'])('clears the active PINs on %s', async operation => {
+  let store!: StoreShape;
+  let shared!: ReturnType<typeof useBatchPin>;
+  let reveal!: ReturnType<typeof usePinReveal>;
+  function Probe() {
+    store = useStore();
+    shared = useBatchPin();
+    reveal = usePinReveal();
+    return null;
+  }
+  function Session({api}: {api: StoreApi}) {
+    return (
+      <PinRevealProvider>
+        <BatchPinProvider>
+          <StoreProvider api={api}>
+            <Probe />
+          </StoreProvider>
+        </BatchPinProvider>
+      </PinRevealProvider>
+    );
+  }
+  let tree!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    tree = TestRenderer.create(<Session api={fakeApi('https://live')} />);
+  });
+  try {
+    await act(async () => {
+      await store.signIn('operator', 'test');
+    });
+    shared.set('1234');
+    reveal.grant('test-card', '567890');
+    expect(shared.value).toBeTruthy();
+    expect(reveal.current()).toBeTruthy();
+    await act(async () => {
+      if (operation === 'sign out') {
+        store.signOut();
+      } else {
+        tree.update(<Session api={fakeApi('https://staging')} />);
+      }
+    });
+    expect(store.signedIn).toBe(false);
+    expect(shared.value).toBeNull();
+    expect(reveal.current()).toBeNull();
+  } finally {
+    act(() => tree.unmount());
+  }
 });
