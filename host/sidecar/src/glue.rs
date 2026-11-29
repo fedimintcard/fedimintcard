@@ -123,7 +123,7 @@ impl PromotedSale {
 /// Called with a sale just before its `PendingTx` is removed. If it fails the record stays.
 pub type PromoteHook = Box<dyn Fn(&PromotedSale) -> Result<()>>;
 
-/// Persists the credited wallet amount and fee against the original sale.
+/// Records the face value of the imported notes and the net wallet credit against the offline transaction.
 pub type WalletCreditHook = Box<dyn Fn(&str, u64, u64) -> Result<()>>;
 
 fn now_ms() -> u64 {
