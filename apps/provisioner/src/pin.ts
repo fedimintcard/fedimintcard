@@ -314,9 +314,8 @@ export function useBatchPin(): BatchPinContext {
 }
 
 /**
- * The batch PIN's holder where its absence is legitimate — the store mounts
- * above the provider, and still has to wipe on sign-out in a tree that has no
- * provider at all (a screen under test).
+ * Standalone store tests can omit the PIN provider. The app supplies it so
+ * batch and session cleanup can wipe the shared PIN.
  */
 export function useOptionalBatchPin(): BatchPinContext | null {
   return useContext(BatchPinCtx);

@@ -9,9 +9,8 @@
  * closes a batch (`ended`). `route` carries only the thing the phase cannot say
  * — Settings, which the operator may open between batches.
  *
- * Provider order is a contract: `SettingsProvider` → `StoreProvider` (the store
- * reads the settings) → `PinRevealProvider` → `BatchPinProvider` (the screens
- * call `usePinReveal`/`useBatchPin`, so a missing one throws on first render).
+ * The store and screens share the same in-memory PIN providers so closing or
+ * replacing a batch clears the PINs that the install loop actually uses.
  */
 import React from 'react';
 import {
@@ -142,13 +141,13 @@ export default function App(): React.JSX.Element {
   return (
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <SettingsProvider>
-        <ConnectedStore>
-          <PinRevealProvider>
-            <BatchPinProvider>
+        <PinRevealProvider>
+          <BatchPinProvider>
+            <ConnectedStore>
               <Navigator />
-            </BatchPinProvider>
-          </PinRevealProvider>
-        </ConnectedStore>
+            </ConnectedStore>
+          </BatchPinProvider>
+        </PinRevealProvider>
       </SettingsProvider>
     </SafeAreaProvider>
   );

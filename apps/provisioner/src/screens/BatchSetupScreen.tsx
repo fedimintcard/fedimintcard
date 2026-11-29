@@ -128,12 +128,6 @@ export function BatchSetupScreen({
     if (!ready) {
       return;
     }
-    // The value reaches the loop via the provider slot, which the loop wipes at
-    // the end of the batch; the store's config carries the policy name only.
-    if (policy === 'batch' && draft.value !== null) {
-      batchPin.set(draft.value);
-      draft.clear();
-    }
     try {
       app.startBatch({
         federation: federation.trim(),
@@ -141,6 +135,12 @@ export function BatchSetupScreen({
         pinPolicy: policy,
         dailyLimitSat: limitNumber,
       });
+      // startBatch clears the previous batch's PIN. Set this one before
+      // onStart arms the first scan, keeping the PIN out of the batch config.
+      if (policy === 'batch' && draft.value !== null) {
+        batchPin.set(draft.value);
+      }
+      draft.clear();
       onStart();
     } catch (e) {
       setStartFailed(e instanceof Error ? e.message : SETUP.startFailed);
