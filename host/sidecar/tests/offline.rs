@@ -254,7 +254,7 @@ async fn federations_v2(State(r): S, Json(report): Json<Value>) -> Response {
     if let Some(down) = r.down() {
         return down;
     }
-    if report["mint_version"] != "v2" || !report["tbs_pks"].as_object().is_some_and(|keys| !keys.is_empty()) {
+    if report["mint_version"] != "v2" || report["tbs_pks"].as_object().is_none_or(|keys| keys.is_empty()) {
         return fail(422, "missing mint v2 keys");
     }
     ok(json!({"ok": true, "mint_version": "v2", "federation_id": report["federation_id"]}))
