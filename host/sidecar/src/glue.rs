@@ -123,6 +123,9 @@ impl PromotedSale {
 /// Called with a sale just before its `PendingTx` is removed. If it fails the record stays.
 pub type PromoteHook = Box<dyn Fn(&PromotedSale) -> Result<()>>;
 
+/// Persists the credited wallet amount and fee against the original sale.
+pub type WalletCreditHook = Box<dyn Fn(&str, u64, u64) -> Result<()>>;
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -299,7 +302,7 @@ pub struct CardWallet {
     pub crash_point: Option<CrashPoint>,
     /// See [`PromoteHook`].
     pub on_promote: Option<PromoteHook>,
-    pub on_wallet_credit: Option<Box<dyn Fn(&str, u64, u64) -> Result<()>>>,
+    pub on_wallet_credit: Option<WalletCreditHook>,
     /// Set for a job on a till configured with ops (`crate::ops`): the card side of `store` came
     /// from the registry, and every write to it goes back there.
     pub ops: Option<OpsLink>,

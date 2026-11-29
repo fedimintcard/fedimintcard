@@ -149,7 +149,8 @@ pub fn parse_params(addr: &LnAddress, v: &Value) -> Result<PayParams, LnurlError
     let exact_flash = super::flash::callback(addr).is_some_and(|u| u == callback);
     let plain = text("text/plain");
     let has_identifier = entries.iter().any(|e| matches!(e.first().and_then(Value::as_str), Some("text/identifier" | "text/email")));
-    if !named && !(exact_flash && !has_identifier && plain.as_ref().is_some_and(|s| !s.is_empty())) {
+    let flash_description = exact_flash && !has_identifier && plain.as_ref().is_some_and(|s| !s.is_empty());
+    if !(named || flash_description) {
         return Err(LnurlError::Identity(format!("the service's metadata does not name {me}")));
     }
     let description: String = text("text/plain").unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_REASON).collect();
