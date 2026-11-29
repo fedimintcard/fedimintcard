@@ -133,7 +133,7 @@ impl Wallet {
         Ok(notes)
     }
 
-    fn validate_v2_ecash(&self, ecash: &ECash) -> Result<Amount> {
+    pub(super) fn validate_v2_ecash(&self, ecash: &ECash) -> Result<Amount> {
         ensure!(self.mint_version == MintVersion::V2 && ecash.unit().is_bitcoin(), "eCash is not from the Bitcoin mint v2 module");
         ensure!(ecash.mint() == Some(self.federation_id()), "eCash is from another federation");
         let notes = ecash.notes();
@@ -185,8 +185,16 @@ impl Wallet {
         };
         let received = tokio::time::timeout(Duration::from_secs(120), self.v2_received(op)).await.context("reissue timed out")??;
         ensure!(received, "mint v2 reissue was rejected");
-        let fee_msat = if already { 0 } else { self.client.get_operation_fees(op).await?.map(|a| a.get_bitcoin().msats).unwrap_or(0) };
-        Ok(Imported { face, fee_msat, already })
+        // The final operation includes protocol fees and any surplus too small to reissue.
+        // Re-read it even after an AlreadyReceived retry. The charge still has the same net credit.
+        let fees = self.final_reissue_fee_msat(op).await;
+        let wallet_credit_msat = fees.and_then(|fee| face.msats.checked_sub(fee));
+        let fee_msat = match (already, fees) {
+            (true, _) => 0,
+            (false, Some(fee)) => fee,
+            (false, None) => self.client.get_operation_fees(op).await?.map(|a| a.get_bitcoin().msats).unwrap_or(0),
+        };
+        Ok(Imported { face, fee_msat, wallet_credit_msat, already })
     }
 
     /// Export the active module's portable bearer token.

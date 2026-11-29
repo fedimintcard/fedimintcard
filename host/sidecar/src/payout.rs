@@ -17,9 +17,11 @@
 pub mod backend;
 pub mod engine;
 pub mod fees;
+pub mod flash;
 pub mod funds;
 pub mod lnurl;
 pub mod net;
+pub mod register;
 pub mod store;
 
 use std::future::Future;
@@ -51,10 +53,14 @@ const MAX_REQUEST_ID: usize = 64;
 pub fn router() -> Router<AdminState> {
     Router::new()
         .route("/admin/payout", get(status))
+        .route("/admin/payout/flash-pair", post(flash::grant).delete(flash::revoke))
+        .route("/admin/payout/register-pair", post(register::grant).delete(register::revoke))
         .route("/admin/payout/settings", put(settings))
         .route("/admin/payout/destination", post(propose).delete(remove))
         .route("/admin/payout/destination/confirm", post(confirm))
         .route("/admin/payout/lightning", post(lightning))
+        .route("/admin/payout/sweep/preview", post(preview_sweep))
+        .route("/admin/payout/sweep/{id}/approve", post(approve_sweep))
         .route("/admin/payout/ecash", post(ecash))
         .route("/admin/payout/records/{id}", get(record))
         .route("/admin/payout/records/{id}/reclaim", post(reclaim))
@@ -260,6 +266,37 @@ struct LightningReq {
     expected_destination: String,
     expected_confirmed_at_ms: u64,
     amount_sat: Option<u64>,
+}
+
+async fn preview_sweep(State(s): State<AdminState>, b: Bytes) -> Reply {
+    let r: LightningReq = match body(&b, "a request ID and confirmed destination") {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if let Err(e) = check_request_id(&r.request_id) {
+        return e;
+    }
+    if r.amount_sat.is_some() {
+        return Reply::fail(400, "bad_amount", "The till calculates the sweep amount.");
+    }
+    locked(s, move |s, b| async move {
+        let e = Engine { dir: s.dir(), backend: &b, fetch: &SafeFetch };
+        let binding = ManualLightning {
+            request_id: r.request_id,
+            expected_destination: r.expected_destination,
+            expected_confirmed_at_ms: r.expected_confirmed_at_ms,
+        };
+        payout_reply(e.preview_sweep(binding).await)
+    })
+    .await
+}
+
+async fn approve_sweep(State(s): State<AdminState>, UrlPath(id): UrlPath<String>) -> Reply {
+    locked(s, move |s, b| async move {
+        let e = Engine { dir: s.dir(), backend: &b, fetch: &SafeFetch };
+        payout_reply(e.approve_sweep(&id, REQUEST_WAIT).await)
+    })
+    .await
 }
 
 async fn lightning(State(s): State<AdminState>, b: Bytes) -> Reply {

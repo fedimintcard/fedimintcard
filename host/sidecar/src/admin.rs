@@ -94,6 +94,10 @@ impl AdminState {
         &self.0.dir
     }
 
+    pub(crate) fn pos_url(&self) -> Option<&str> {
+        self.0.pos_url.as_deref()
+    }
+
     pub fn payout_lock(&self) -> &Mutex<()> {
         &self.0.payout_lock
     }

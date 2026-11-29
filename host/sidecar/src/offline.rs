@@ -396,6 +396,7 @@ fn write_into_card_file(ops: &Ops, c: &OfflineCharge) -> Result<()> {
         st.pending_txs.push(PendingTx {
             txid: c.txid.clone(),
             tx_hex: c.signed_hex.clone(),
+            quoted_signing: None,
             // The registry has the signed bytes: any till may send them, so never abandon unsent.
             submitted: true,
             accepted: false,

@@ -57,6 +57,7 @@ pub struct PayParams {
     pub min_msat: u64,
     pub max_msat: u64,
     pub description: String,
+    pub flash_plain_description: Option<String>,
     /// sha256 of the metadata string: what the invoice's description hash must be.
     pub metadata_hash: [u8; 32],
 }
@@ -145,7 +146,10 @@ pub fn parse_params(addr: &LnAddress, v: &Value) -> Result<PayParams, LnurlError
     };
     let me = addr.to_text();
     let named = ["text/identifier", "text/email"].iter().any(|k| text(k).is_some_and(|t| t.trim().eq_ignore_ascii_case(&me)));
-    if !named {
+    let exact_flash = super::flash::callback(addr).is_some_and(|u| u == callback);
+    let plain = text("text/plain");
+    let has_identifier = entries.iter().any(|e| matches!(e.first().and_then(Value::as_str), Some("text/identifier" | "text/email")));
+    if !named && !(exact_flash && !has_identifier && plain.as_ref().is_some_and(|s| !s.is_empty())) {
         return Err(LnurlError::Identity(format!("the service's metadata does not name {me}")));
     }
     let description: String = text("text/plain").unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_REASON).collect();
@@ -155,6 +159,7 @@ pub fn parse_params(addr: &LnAddress, v: &Value) -> Result<PayParams, LnurlError
         min_msat,
         max_msat,
         description,
+        flash_plain_description: if exact_flash { plain } else { None },
         metadata_hash: sha256::Hash::hash(metadata.as_bytes()).to_byte_array(),
     })
 }
@@ -199,6 +204,10 @@ pub struct CheckedInvoice {
 /// Accept `pr` only if it is exactly the invoice asked for (see the module docs). Its signature is
 /// checked by the parse.
 pub fn check_invoice(pr: &str, e: &Expect) -> Result<CheckedInvoice, String> {
+    check_invoice_description(pr, e, None)
+}
+
+pub fn check_invoice_description(pr: &str, e: &Expect, flash_plain: Option<&str>) -> Result<CheckedInvoice, String> {
     let inv = crate::wallet::parse_bolt11(pr).map_err(|err| format!("{err:#}"))?;
     let amount = inv.amount_milli_satoshis().unwrap_or(0);
     if amount != e.amount_msat {
@@ -209,6 +218,7 @@ pub fn check_invoice(pr: &str, e: &Expect) -> Result<CheckedInvoice, String> {
     }
     match inv.description() {
         Bolt11InvoiceDescriptionRef::Hash(h) if h.0.to_byte_array() == e.description_hash => {}
+        Bolt11InvoiceDescriptionRef::Direct(d) if flash_plain.is_some_and(|text| d.to_string() == text) => {}
         _ => return Err("the invoice's description hash does not commit to the address's metadata".into()),
     }
     let expires_at_ms = inv.expires_at().map_or(u64::MAX, |d| d.as_millis().min(u64::MAX as u128) as u64);

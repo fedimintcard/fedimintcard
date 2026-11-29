@@ -64,16 +64,25 @@ pub struct SaleRec {
     pub short_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settlement {
+    pub notes_msat: u64,
+    pub wallet_credit_msat: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SalesFile {
     pub version: u32,
     pub next_id: u64,
+    /// Net proceeds per charge from its completed reissue. Older entries have no measurement.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wallet_credits: std::collections::BTreeMap<String, Settlement>,
     pub sales: Vec<SaleRec>,
 }
 
 impl Default for SalesFile {
     fn default() -> Self {
-        Self { version: SALES_VERSION, next_id: 1, sales: vec![] }
+        Self { version: SALES_VERSION, next_id: 1, wallet_credits: Default::default(), sales: vec![] }
     }
 }
 
@@ -102,6 +111,21 @@ impl SalesStore {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         Ok(Self { path, file, memo: vec![] })
+    }
+
+    pub fn record_wallet_credit(&mut self, txid: &str, notes_msat: u64, wallet_credit_msat: u64) -> Result<()> {
+        anyhow::ensure!(wallet_credit_msat <= notes_msat, "wallet credit exceeds the reissued notes");
+        let credit = Settlement { notes_msat, wallet_credit_msat };
+        if let Some(existing) = self.file.wallet_credits.get(txid) {
+            anyhow::ensure!(*existing == credit, "wallet credit disagrees with the saved reissue");
+            return Ok(());
+        }
+        self.file.wallet_credits.insert(txid.to_owned(), credit);
+        if let Err(e) = self.save() {
+            self.file.wallet_credits.remove(txid);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -195,5 +219,26 @@ impl SalesStore {
         std::fs::rename(&tmp, &self.path)?;
         std::fs::File::open(dir)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_a_single_measured_credit_after_reopen_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sales.json");
+        std::fs::write(&file, r#"{"version":1,"next_id":1,"sales":[]}"#).unwrap();
+        let mut ledger = SalesStore::open(&file).unwrap();
+        assert!(ledger.file.wallet_credits.is_empty());
+        ledger.record_wallet_credit("charge", 4016, 3584).unwrap();
+        let mut ledger = SalesStore::open(&file).unwrap();
+        ledger.record_wallet_credit("charge", 4016, 3584).unwrap();
+        assert!(ledger.record_wallet_credit("charge", 4016, 4016).is_err());
+        assert_eq!(ledger.file.wallet_credits["charge"].wallet_credit_msat, 3584);
+        assert_eq!(ledger.file.wallet_credits["charge"].notes_msat, 4016);
+        assert_eq!(ledger.file.wallet_credits.len(), 1);
     }
 }

@@ -299,6 +299,7 @@ pub struct CardWallet {
     pub crash_point: Option<CrashPoint>,
     /// See [`PromoteHook`].
     pub on_promote: Option<PromoteHook>,
+    pub on_wallet_credit: Option<Box<dyn Fn(&str, u64, u64) -> Result<()>>>,
     /// Set for a job on a till configured with ops (`crate::ops`): the card side of `store` came
     /// from the registry, and every write to it goes back there.
     pub ops: Option<OpsLink>,
@@ -348,6 +349,7 @@ impl CardWallet {
             recovered_cashouts: vec![],
             crash_point: None,
             on_promote: None,
+            on_wallet_credit: None,
             ops: None,
             pin: None,
             cert_key: None,
@@ -408,7 +410,7 @@ impl CardWallet {
         Ok(())
     }
 
-    fn fee_fn(&self) -> impl Fn(u64) -> u64 + use<> {
+    pub(crate) fn fee_fn(&self) -> impl Fn(u64) -> u64 + use<> {
         let cfg = self.wallet.mint_cfg.fee_consensus.clone();
         move |a| cfg.fee(Amount::from_msats(a)).msats
     }
@@ -1003,6 +1005,10 @@ impl CardWallet {
                     }
                     HostKind::Till => match self.wallet.import(&oob).await {
                         Ok(imp) => {
+                            // Persist before clearing the original group so a crash can replay the same operation.
+                            if let (Some(record), Some(credit)) = (&self.on_wallet_credit, imp.wallet_credit_msat) {
+                                record(txid, imp.face.msats, credit)?;
+                            }
                             if !imp.already {
                                 rec.till_received += imp.face.msats;
                                 rec.till_fee += imp.fee_msat;
@@ -1098,6 +1104,10 @@ impl CardWallet {
                     return Ok(());
                 }
             }
+        }
+        if !ptx.submitted && ptx.quoted_signing.is_some() {
+            // Generic maintenance has neither the original card nor the holder's confirmation.
+            return Ok(());
         }
         if !ptx.submitted {
             // Signed or not, it never left this machine.
@@ -1337,13 +1347,19 @@ impl CardWallet {
     // ---------------------------------------------------------------- spending
 
     /// Build, persist, sign and submit a spend of `inputs` (live note records) into `outs`.
-    /// Returns the txid once the federation accepted it. Any error before the transaction is
-    /// submitted removes the records of its outputs again.
+    /// Returns the txid once the federation accepted it. A partially signed, quoted sale
+    /// keeps its exact transaction and output keys so the original card can finish it.
     ///
     /// On ops (`self.ops`) the same order runs through the registry: the intent (the unsigned
     /// transaction) is recorded there after step 1, and the signed bytes before anything is sent.
     /// If ops does not take either, the charge is abandoned here and never sent.
-    async fn sign_and_submit(&mut self, inputs: &[NoteRec], outs: Vec<PlannedOut>, template: PendingTx) -> Result<TransactionId> {
+    async fn sign_and_submit(
+        &mut self,
+        inputs: &[NoteRec],
+        outs: Vec<PlannedOut>,
+        template: PendingTx,
+        approval: Option<&crate::till::quoted::Approval>,
+    ) -> Result<TransactionId> {
         // Writes this till still owes ops for the card (an earlier outcome, a renewed slot) go
         // first: the intent below is refused while ops thinks the card is mid-charge.
         if self.ops.is_some() {
@@ -1351,14 +1367,12 @@ impl CardWallet {
         }
         let mint_id = self.wallet.mint_id;
         let mut tx_inputs = vec![];
-        let mut keys = vec![];
         for n in inputs {
             let nonce = nonce_from_hex(&n.nonce)?;
             let signature = dec(n.signature.as_deref().context("live note without signature")?)?;
             tx_inputs.push(self.wallet.mint_version.input(mint_id, n.amount_msat, nonce, signature)?);
-            keys.push((n.slot, XOnlyPublicKey::from(nonce.0)));
         }
-        let mut tx = Transaction {
+        let tx = Transaction {
             inputs: tx_inputs,
             outputs: outs.iter().map(|o| self.wallet.mint_version.output(mint_id, o.amount, o.blinded)).collect::<Result<_>>()?,
             nonce: rand::thread_rng().r#gen(),
@@ -1370,6 +1384,14 @@ impl CardWallet {
         //    write any note it lacks (SET_NOTE) and check the limit before anything is recorded.
         if self.card_sign_once()? {
             self.prepare_inputs_v3(inputs, txid.to_byte_array())?;
+        }
+
+        // Accept the holder's exact terms before creating any restartable signing record.
+        // Failed PIN or disappearing card here leaves neither an intent nor a signature.
+        if let Some(a) = approval {
+            a.check_card(self)?;
+            self.verify_pin_session()?;
+            a.check_fresh()?;
         }
 
         // 1. Persist every secret needed to collect the outputs, and where each one will be,
@@ -1398,67 +1420,121 @@ impl CardWallet {
             }
         }
         let input_nonces: Vec<String> = inputs.iter().map(|n| n.nonce.clone()).collect();
-        let client_ref = template.client_ref.clone();
-        self.store.state.pending_txs.push(PendingTx {
+        let p = PendingTx {
+            spent: inputs.iter().map(|n| (n.slot, n.amount_msat)).collect(),
             txid: group.clone(),
             tx_hex: None,
+            quoted_signing: approval
+                .map(|a| crate::state::QuotedSigning { quote_id: a.id().to_owned(), unsigned_hex: tx.consensus_encode_to_hex() }),
             submitted: false,
             accepted: false,
-            inputs: input_nonces.clone(),
+            inputs: input_nonces,
             ..template
-        });
+        };
+        self.store.state.pending_txs.push(p.clone());
         self.store.save()?;
-
-        // 1b. On ops: the intent, before the card signs. Refused or unreachable: nothing was
-        //     signed, so the records go (and ops is told, in case it took the intent after all).
-        if self.ops.is_some() {
-            let change: Vec<serde_json::Value> = outs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, o)| match &o.owner {
-                    Owner::Card { slot, nonce, key } => Some(serde_json::json!({
-                        "slot": slot, "amount_msat": o.amount, "nonce": nonce_hex(*nonce),
-                        "blinding_key": enc(key), "out_idx": i,
-                    })),
-                    Owner::Host { .. } => None,
-                })
-                .collect();
-            let unsigned = tx.consensus_encode_to_hex();
-            if let Err(e) = self.ops_intent(&group, client_ref.as_deref(), &unsigned, &input_nonces, change).await {
-                self.abandon_group(&group);
-                self.store.save()?;
-                return Err(e);
-            }
+        if let Some(a) = approval {
+            a.bind_transaction(&group)?;
         }
 
-        // 2. Sign on the card. Failure here means nothing was sent: forget the records.
+        // The signed bytes cannot leave this till until the registry has first reserved
+        // these exact inputs. Reuse the stored transaction even after a lost intent reply.
+        if let Err(e) = self.register_prepared_intent(&p, &tx).await {
+            if approval.is_some() {
+                return Err(SpendFault::Undecided(format!("registration of quoted transaction {group} awaits reconciliation")).into());
+            }
+            self.abandon_group(&group);
+            self.store.save()?;
+            return Err(e);
+        }
+        if approval.is_none()
+            && let Err(e) = self.verify_pin_session()
+        {
+            self.abandon_group(&group);
+            self.store.save()?;
+            return Err(e);
+        }
+        self.sign_prepared(p, tx).await
+    }
+
+    async fn register_prepared_intent(&mut self, p: &PendingTx, tx: &Transaction) -> Result<()> {
+        let Some(link) = &self.ops else { return Ok(()) };
+        if link.open.contains(&p.txid) {
+            return Ok(());
+        }
+        let change = p
+            .change
+            .iter()
+            .map(|&(slot, amount)| {
+                let n = self
+                    .store
+                    .state
+                    .notes
+                    .iter()
+                    .find(|n| n.txid.as_ref() == Some(&p.txid) && n.slot == slot && n.amount_msat == amount)
+                    .context("missing the quoted change note")?;
+                Ok(serde_json::json!({
+                    "slot": slot, "amount_msat": amount, "nonce": n.nonce,
+                    "blinding_key": n.blinding_key.as_ref().context("missing change blinding key")?,
+                    "out_idx": n.out_idx.context("missing change output index")?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.ops_intent(&p.txid, p.client_ref.as_deref(), &tx.consensus_encode_to_hex(), &p.inputs, change).await
+    }
+
+    /// Finish a quote after a card or process interruption. Only the caller holding the
+    /// approved quote can enter here. The signed digest and wallet outputs come from disk.
+    pub(crate) async fn resume_quoted_signing(&mut self, p: PendingTx, approval: &crate::till::quoted::Approval) -> Result<TransactionId> {
+        let signing = p.quoted_signing.as_ref().context("no quoted transaction awaiting its card")?;
+        approval.check_pending(&p)?;
+        approval.check_card(self)?;
+        let tx = Transaction::consensus_decode_hex(&signing.unsigned_hex, self.wallet.client.decoders())
+            .map_err(|_| anyhow!("could not decode the saved quoted transaction"))?;
+        anyhow::ensure!(tx.tx_hash().to_string() == p.txid, "saved quoted transaction digest changed");
+        approval.bind_transaction(&p.txid)?;
+        self.verify_pin_session()?;
+        self.register_prepared_intent(&p, &tx).await?;
+        self.sign_prepared(p, tx).await
+    }
+
+    async fn sign_prepared(&mut self, p: PendingTx, mut tx: Transaction) -> Result<TransactionId> {
+        let txid = tx.tx_hash();
+        let group = txid.to_string();
+        let strict = p.quoted_signing.is_some();
+        let input_nonces = p.inputs.clone();
         let signed: Result<()> = (|| {
-            // SIGN refuses with 6A94 unless this selection has verified a PIN, and the applet
-            // drops that on every SELECT (`select()` calls `pin.reset()`). The till re-selects
-            // between sales and outlives the one verify done when the wallet opened, so the
-            // session is opened here, in the selection that is about to sign. One verify covers
-            // every slot's signature below.
-            self.verify_pin_session()?;
+            anyhow::ensure!(p.spent.len() == p.inputs.len() && !p.spent.is_empty(), "invalid saved input slots");
             let digest = txid.to_byte_array();
             let msg = Message::from_digest(digest);
             let mut sigs = vec![];
-            for (slot, key) in &keys {
+            for ((slot, _), nonce) in p.spent.iter().zip(&p.inputs) {
+                let public = XOnlyPublicKey::from(nonce_from_hex(nonce)?.0);
                 let sig = on_card(|| self.card.sign(*slot, &digest)).with_context(|| format!("card signature, slot {slot}"))?;
-                SECP256K1.verify_schnorr(&sig, &msg, key).context("card signature does not verify on the host")?;
+                SECP256K1.verify_schnorr(&sig, &msg, &public).context("card signature does not verify on the host")?;
                 sigs.push(sig);
             }
             tx.signatures = TransactionSignature::NaiveMultisig(sigs);
             Ok(())
         })();
         if let Err(e) = signed {
+            if strict {
+                return Err(SpendFault::Undecided(format!("quoted transaction {group} awaits the same card")).into());
+            }
             self.abandon_group(&group);
             self.store.save()?;
             return Err(e);
         }
-        // 3. Record the signed bytes, then that we are about to send, then send.
+        // An interrupted remote POST is recoverable from the exact signed bytes, even
+        // when the process dies before the registry's acknowledgement.
         let signed_hex = tx.consensus_encode_to_hex();
         if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == group) {
             p.tx_hex = Some(signed_hex.clone());
+            if strict {
+                p.quoted_signing = None;
+                p.ops_unconfirmed = self.ops.is_some();
+                p.submitted = self.ops.is_none();
+            }
         }
         self.store.save()?;
         if self.ops.is_some() {
@@ -1493,6 +1569,7 @@ impl CardWallet {
             }
             if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == group) {
                 p.submitted = true;
+                p.ops_unconfirmed = false;
             }
             self.store.save()?;
         }
@@ -1508,11 +1585,14 @@ impl CardWallet {
                 ensure!(accepted == txid, "federation returned a different txid");
                 // `accepted` is set only once the federation's own confirmation arrives; until
                 // then recovery keeps resubmitting the stored bytes.
-                if tokio::time::timeout(Duration::from_secs(30), self.wallet.client.api().await_transaction(txid)).await.is_ok() {
+                if matches!(tokio::time::timeout(Duration::from_secs(30), self.wallet.client.api().await_transaction(txid)).await, Ok(confirmed) if confirmed == txid)
+                {
                     if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == group) {
                         p.accepted = true;
                     }
                     self.store.save()?;
+                } else if strict {
+                    return Err(SpendFault::Undecided(format!("quoted transaction {group} awaits federation confirmation")).into());
                 }
                 if self.crash_point == Some(CrashPoint::AfterSubmit) {
                     bail!("simulated crash after submit");
@@ -1637,6 +1717,15 @@ impl CardWallet {
     /// [`spend`](Self::spend) for the till service: `client_ref` is stored on the `PendingTx`, in
     /// the save that creates it, before anything is signed or submitted.
     pub async fn spend_ref(&mut self, price_msat: u64, client_ref: Option<&str>) -> Result<SpendReport> {
+        self.spend_authorized(price_msat, client_ref, None).await
+    }
+
+    pub(crate) async fn spend_authorized(
+        &mut self,
+        price_msat: u64,
+        client_ref: Option<&str>,
+        approval: Option<&crate::till::quoted::Approval>,
+    ) -> Result<SpendReport> {
         // A card older than 4.0 is refused first, whatever it holds: no change is written to it.
         self.require_current_card()?;
         self.start_clean().await?;
@@ -1696,6 +1785,12 @@ impl CardWallet {
         };
         let inputs: Vec<NoteRec> = plan.inputs.iter().map(|&i| live[i].clone()).collect();
         let amounts: Vec<u64> = plan.till.iter().chain(&plan.change).copied().collect();
+        if let Some(approval) = approval {
+            approval.check_card(self)?;
+            let debit = inputs.iter().map(|n| n.amount_msat).sum::<u64>() - plan.change.iter().sum::<u64>();
+            let fees = inputs.iter().map(|n| fee(n.amount_msat)).sum::<u64>() + plan::fee_sum(&amounts, &fee);
+            approval.authorize(price_msat, debit, plan.overpay, fees)?;
+        }
         self.require_tiers(&amounts)?;
         // Before the intent: it names the change slots' keys, and ops refuses unkeyed ones.
         self.ops_make_room(plan.change.len()).await?;
@@ -1728,7 +1823,7 @@ impl CardWallet {
             change: change.clone(),
             ..Default::default()
         };
-        let txid = self.sign_and_submit(&inputs, outs, template).await?;
+        let txid = self.sign_and_submit(&inputs, outs, template, approval).await?;
 
         // Accepted. From here on nothing is an error.
         let mut warnings = vec![];
@@ -1790,7 +1885,7 @@ impl CardWallet {
             .with_context(|| format!("a {} msat note cannot pay its own fee", note.amount_msat))?;
         self.require_tiers(&amounts)?;
         let outs = self.build_outs(&amounts, |_| Ok(OwnerKind::Host(HostKind::Till)))?;
-        let txid = self.sign_and_submit(std::slice::from_ref(&note), outs, PendingTx::default()).await?;
+        let txid = self.sign_and_submit(std::slice::from_ref(&note), outs, PendingTx::default(), None).await?;
 
         let mut warnings = vec![];
         let rec = match self.resolve_pending(FETCH_TIMEOUT).await {
@@ -1921,6 +2016,9 @@ pub fn write_notes(card: &mut dyn Card, notes: &[CardNote]) -> Result<Written> {
         };
         match on_card(|| card.set_note(*slot, *amount, &sig, &reg)) {
             Ok(()) => out.written += 1,
+            // A balance-only reader permits signed change but declines other loads. Keep the
+            // signature and continue to later slots: the decline is scoped to this command.
+            Err(e) if status_word(&e) == Some(fedimint_card_host_card::SW_INS_NOT_SUPPORTED) => continue,
             // The card does not take this signature: the note waits, and the next ones go on.
             Err(e) if status_word(&e) == Some(fedimint_card_host_card::v3::SW_SECURITY_STATUS_NOT_SATISFIED) => {
                 tracing::warn!("slot {slot}: the card refused the registry's signature over the note; not written");
@@ -2188,6 +2286,33 @@ mod tests {
 
     fn state_of(card: &mut SoftCard, slot: u8) -> SlotState {
         card.get_slot(slot).unwrap().state
+    }
+
+    #[test]
+    fn balance_reader_skips_an_unrelated_load_and_finishes_change_once() {
+        use fedimint_card_host_card::{CardClient, Opening, Transport, softkit::SoftTransport};
+        struct BalanceReader(SoftTransport);
+        impl Transport for BalanceReader {
+            fn transmit(&mut self, cmd: &[u8]) -> Result<Vec<u8>> {
+                if cmd.starts_with(&[0xb0, 0x14, 0]) {
+                    return Ok(vec![0x6d, 0x00]);
+                }
+                self.0.transmit(cmd)
+            }
+        }
+        let (mut chip, notes) = card_and_notes(&[0, 24], Some(&test_registry_key()));
+        fedimint_card_host_card::softkit::open_test_session(&mut chip).unwrap();
+        chip.set_change(24, 1024, &Opening { txid: [42; 32], out_idx: 1, blinding_key: [7; 32] }).unwrap();
+        let mut reader = CardClient::new(BalanceReader(SoftTransport::new(chip)));
+        reader.select().unwrap();
+        for expected in [1, 0] {
+            let result = write_notes(&mut reader, &notes).unwrap();
+            assert_eq!(result.written, expected);
+            assert!(result.refused.is_empty());
+            assert_eq!(reader.get_slot(0).unwrap().state, SlotState::Keyed);
+            let change = reader.get_slot(24).unwrap();
+            assert_eq!((change.state, change.amount_msat, change.sig48), (SlotState::Note, 1024, SIG48));
+        }
     }
 
     #[test]
