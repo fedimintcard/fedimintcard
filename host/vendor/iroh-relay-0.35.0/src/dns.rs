@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use hickory_resolver::{
+    config::{ResolverConfig, ResolverOpts, GOOGLE},
     net::runtime::TokioRuntimeProvider,
     proto::{op::Message, rr::RData},
     TokioResolver,
@@ -30,6 +31,52 @@ pub const N0_DNS_NODE_ORIGIN_STAGING: &str = "staging-dns.iroh.link";
 #[derive(Debug, Clone)]
 pub struct DnsResolver(TokioResolver);
 
+fn usable_system_config(
+    system: Option<(ResolverConfig, ResolverOpts)>,
+) -> (ResolverConfig, ResolverOpts) {
+    let (config, options) = system.unwrap_or_default();
+    let (domain, search, mut servers) = config.into_parts();
+    servers.retain(|server| !WINDOWS_BAD_SITE_LOCAL_DNS_SERVERS.contains(&server.ip));
+    if servers.is_empty() {
+        servers = ResolverConfig::udp_and_tcp(&GOOGLE).into_parts().2;
+    }
+    (ResolverConfig::from_parts(domain, search, servers), options)
+}
+
+// The native POS library is embedded without an Android Activity or an Apple
+// desktop SystemConfiguration session. Preserve the previous resolv.conf path.
+#[cfg(any(
+    test,
+    any(
+        target_os = "android",
+        all(target_vendor = "apple", not(target_os = "macos"))
+    )
+))]
+fn mobile_resolver_config(bytes: &[u8]) -> Option<(ResolverConfig, ResolverOpts)> {
+    use hickory_resolver::{config::NameServerConfig, proto::rr::Name};
+    let parsed = resolv_conf::Config::parse(bytes).ok()?;
+    let servers = parsed
+        .nameservers
+        .iter()
+        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
+        .collect();
+    let domain = parsed
+        .get_system_domain()
+        .and_then(|name| name.parse().ok());
+    let search = parsed
+        .get_last_search_or_domain()
+        .filter(|name| *name != "--")
+        .map(Name::from_str_relaxed)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut opts = ResolverOpts::default();
+    opts.ndots = parsed.ndots as usize;
+    opts.timeout = Duration::from_secs(parsed.timeout.into());
+    opts.attempts = parsed.attempts as usize;
+    opts.edns0 = parsed.edns0;
+    Some((ResolverConfig::from_parts(domain, search, servers), opts))
+}
+
 impl DnsResolver {
     /// Create a new DNS resolver with sensible cross-platform defaults.
     ///
@@ -37,12 +84,20 @@ impl DnsResolver {
     /// This does not work at least on some Androids, therefore we fallback
     /// to the default `ResolverConfig` which uses eg. to google's `8.8.8.8` or `8.8.4.4`.
     pub fn new() -> Self {
-        let (system_config, mut options) =
-            hickory_resolver::system_conf::read_system_conf().unwrap_or_default();
+        #[cfg(any(
+            target_os = "android",
+            all(target_vendor = "apple", not(target_os = "macos"))
+        ))]
+        let system = std::fs::read("/etc/resolv.conf")
+            .ok()
+            .and_then(|bytes| mobile_resolver_config(&bytes));
+        #[cfg(not(any(
+            target_os = "android",
+            all(target_vendor = "apple", not(target_os = "macos"))
+        )))]
+        let system = hickory_resolver::system_conf::read_system_conf().ok();
 
-        let (domain, search, mut servers) = system_config.into_parts();
-        servers.retain(|server| !WINDOWS_BAD_SITE_LOCAL_DNS_SERVERS.contains(&server.ip));
-        let config = hickory_resolver::config::ResolverConfig::from_parts(domain, search, servers);
+        let (config, mut options) = usable_system_config(system);
 
         // see [`DnsResolver::lookup_ipv4_ipv6`] for info on why we avoid `LookupIpStrategy::Ipv4AndIpv6`
         options.ip_strategy = hickory_resolver::config::LookupIpStrategy::Ipv4thenIpv6;
@@ -406,6 +461,26 @@ pub(crate) mod tests {
     use tracing_test::traced_test;
 
     use super::*;
+
+    #[test]
+    fn mobile_dns_uses_system_servers_and_falls_back_when_unavailable() {
+        let (config, _) = usable_system_config(mobile_resolver_config(
+            b"nameserver 192.0.2.8\nsearch local.test\n",
+        ));
+        assert_eq!(config.name_servers()[0].ip.to_string(), "192.0.2.8");
+        assert_eq!(config.search().len(), 1);
+        for system in [
+            None,
+            mobile_resolver_config(b""),
+            mobile_resolver_config(b"nameserver fec0:0:0:ffff::1\n"),
+        ] {
+            let (config, _) = usable_system_config(system);
+            assert!(config
+                .name_servers()
+                .iter()
+                .any(|server| server.ip.to_string() == "8.8.8.8"));
+        }
+    }
 
     #[tokio::test]
     #[traced_test]
