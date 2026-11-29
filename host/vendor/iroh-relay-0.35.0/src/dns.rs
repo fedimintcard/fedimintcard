@@ -58,7 +58,12 @@ fn mobile_resolver_config(bytes: &[u8]) -> Option<(ResolverConfig, ResolverOpts)
     let servers = parsed
         .nameservers
         .iter()
-        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
+        .map(|ip| {
+            let mut server = NameServerConfig::udp_and_tcp(ip.into());
+            // A split-DNS deployment can resolve the name on a later server.
+            server.trust_negative_responses = false;
+            server
+        })
         .collect();
     let domain = parsed
         .get_system_domain()
@@ -469,6 +474,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(config.name_servers()[0].ip.to_string(), "192.0.2.8");
         assert_eq!(config.search().len(), 1);
+        assert!(!config.name_servers()[0].trust_negative_responses);
         for system in [
             None,
             mobile_resolver_config(b""),
