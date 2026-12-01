@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -7,6 +8,12 @@ struct TillPairing: Equatable {
     let baseURL: String
     /// The till's POS token; nil only for a typed URL with no token.
     let token: String?
+
+    /// The offline kit's owner. Its cache never contains the bearer token.
+    var offlinePairingID: String {
+        let identity = baseURL + "\0" + (token.map { "bearer:" + $0 } ?? "anonymous")
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     static let scheme = "fedimintcard-till:"
 
@@ -51,12 +58,12 @@ struct TillPairing: Equatable {
     }
 }
 
-/// Whether pairing `newURL` leaves payments the phone holds (`onPhone`, waiting to sync or held for
+/// Whether pairing `newID` leaves payments the phone holds (`onPhone`, waiting to sync or held for
 /// their cards) with no till to sync to: they are the till paired now's or, with none paired, the
 /// till the kit came from. Another till refuses them (docs/POS-OFFLINE.md).
-func strandsPayments(onPhone: Int, pairedURL: String?, kitTillURL: String?, newURL: String) -> Bool {
-    guard onPhone > 0, let holder = pairedURL ?? kitTillURL else { return false }
-    return holder != newURL
+func strandsPayments(onPhone: Int, pairedID: String?, kitPairingID: String?, newID: String) -> Bool {
+    guard onPhone > 0, let holder = pairedID ?? kitPairingID else { return false }
+    return holder != newID
 }
 
 /// Persists the pairing. The app uses the Keychain; tests use a dictionary.

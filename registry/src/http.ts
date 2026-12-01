@@ -6,6 +6,7 @@
 
 /** Refusals a route throws; `index.ts` turns each into its status. */
 export class Conflict extends Error {}
+export class Forbidden extends Error {}
 export class NotFound extends Error {}
 export class BadRequest extends Error {}
 /** 422: well-formed, but not true (a signature the federation did not make). */
@@ -63,8 +64,8 @@ export function isShortId(value: unknown): value is string {
   return isHex(value, 4);
 }
 
-export function isPinPolicy(value: unknown): value is 'batch' | 'perCard' {
-  return value === 'batch' || value === 'perCard';
+export function isPinPolicy(value: unknown): value is 'batch' | 'perCard' | 'holder' {
+  return value === 'batch' || value === 'perCard' || value === 'holder';
 }
 
 export function isPositiveInt(value: unknown): value is number {

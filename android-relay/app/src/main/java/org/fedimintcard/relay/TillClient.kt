@@ -9,7 +9,7 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 
-data class RawResponse(val status: Int, val body: String)
+data class RawResponse(val status: Int, val body: String, val wallet: String? = null)
 
 /** Thrown by a transport for IO failures after the connection was established. */
 class PostConnectException(cause: Throwable) : IOException(cause.message, cause)
@@ -68,12 +68,13 @@ sealed class ChargeResult {
 class TillClient(private val baseUrl: () -> String, private val transport: Transport, private val token: () -> String? = { null }) {
     private fun url(path: String) = baseUrl().trimEnd('/') + path
 
-    private fun call(method: String, path: String, body: String?, readMs: Int, link: String? = null): TillResult<RawResponse> =
+    private fun call(method: String, path: String, body: String?, readMs: Int, link: String? = null, wallet: String? = null, origin: String = baseUrl().trimEnd('/')): TillResult<RawResponse> =
         try {
             val headers = HashMap<String, String>()
             token()?.let { headers["Authorization"] = "Bearer $it" }
             link?.let { headers["X-Card-Link"] = it }
-            TillResult.Ok(transport.send(method, url(path), body, CONNECT_MS, readMs, headers))
+            wallet?.let { headers["X-Fedimint-Wallet"] = it }
+            TillResult.Ok(transport.send(method, origin + path, body, CONNECT_MS, readMs, headers))
         } catch (e: SocketTimeoutException) {
             TillResult.Err(TillError.Timeout)
         } catch (e: PostConnectException) {
@@ -104,6 +105,41 @@ class TillClient(private val baseUrl: () -> String, private val transport: Trans
         pin?.wipe()
     }
 
+    fun holderPIN(binding: HolderPINBinding, old: Pin?, new: Pin, link: String?): HolderPINReply {
+        try {
+            val origin = baseUrl().trimEnd('/')
+            val url = URL(origin)
+            if (origin != binding.till || token().isNullOrEmpty() || link.isNullOrEmpty() ||
+                binding.first != (old == null) || !(url.protocol == "https" ||
+                (url.protocol == "http" && url.host in setOf("127.0.0.1", "[::1]", "::1")))) {
+                return HolderPINReply.Declined("Use a secure, paired till and tap the same card again.")
+            }
+            val path = if (binding.first) "/v1/card/first-pin" else "/v1/card/change-pin"
+            val fields = JSONObject().put("short_id", binding.shortId)
+            new.withChars { fields.put("new_pin", String(it)) }
+            old?.withChars { fields.put("old_pin", String(it)) }
+            val response = (call("POST", path, fields.toString(), CARD_BALANCE_READ_MS, link, binding.wallet, origin)
+                    as? TillResult.Ok)?.value ?: return HolderPINReply.Uncertain
+            val result = JSONObject(response.body)
+            if (response.status == 200 && result.opt("ok") == true && result.opt("pin_set") == true &&
+                result.opt("short_id") == binding.shortId) return HolderPINReply.Confirmed
+            val message = when (result.optString("error")) {
+                "header_required", "header_rejected" -> "Till needs a current Bitcoin header. Try again when the till is online."
+                "wrong_recipient" -> "Tap the same card you checked."
+                "wrong_pin" -> "The card declined that PIN."
+                "pin_wait" -> "The card needs a moment before you try its PIN again."
+                "card_not_new" -> "This card already has a PIN. Check its balance again."
+                else -> return HolderPINReply.Uncertain
+            }
+            return HolderPINReply.Declined(message)
+        } catch (_: JSONException) {
+            return HolderPINReply.Uncertain
+        } finally {
+            old?.wipe()
+            new.wipe()
+        }
+    }
+
     fun sales(): TillResult<SalesList> = when (val r = call("GET", "/v1/sales", null, QUICK_READ_MS)) {
         is TillResult.Err -> r
         is TillResult.Ok -> parseSales(r.value.body)
@@ -113,10 +149,10 @@ class TillClient(private val baseUrl: () -> String, private val transport: Trans
      * Reads the card. Long timeout on purpose: the till must reach the card over the relay and
      * reconcile every note against the federation before it can answer.
      */
-    fun cardBalance(link: String? = null): BalanceResult =
-        when (val r = call("POST", "/v1/card/balance", "", CARD_BALANCE_READ_MS, link)) {
+    fun cardBalance(link: String? = null, origin: String = baseUrl().trimEnd('/')): BalanceResult =
+        when (val r = call("POST", "/v1/card/balance", "", CARD_BALANCE_READ_MS, link, origin = origin)) {
             is TillResult.Err -> BalanceResult.Failed(r.error)
-            is TillResult.Ok -> parseCardBalance(r.value.status, r.value.body)
+            is TillResult.Ok -> parseCardBalance(r.value.status, r.value.body, origin, r.value.wallet)
         }
 
     /**
@@ -124,11 +160,13 @@ class TillClient(private val baseUrl: () -> String, private val transport: Trans
      * [shortId] the till fits the amount to that card's free slots, or refuses a full card
      * (`card_full`) before any invoice exists.
      */
-    fun createTopUp(amountMsat: Long, clientRef: String, shortId: String? = null): TopUpReply<TopUp> {
+    fun createTopUp(amountMsat: Long, clientRef: String, shortId: String? = null, scope: HolderPINBinding? = null): TopUpReply<TopUp> {
         val o = JSONObject().put("amount_msat", amountMsat).put("client_ref", clientRef).put("fee_quote_version", 1)
         if (shortId != null) o.put("short_id", shortId)
         val body = o.toString()
-        return when (val r = call("POST", "/v1/topup/fee-inclusive", body, QUICK_READ_MS + 20_000)) {
+        val origin = baseUrl().trimEnd('/')
+        if (scope != null && (origin != scope.till || shortId != scope.shortId)) return TopUpReply.Failed(TillError.BadResponse("Check the balance with the original till"))
+        return when (val r = call("POST", "/v1/topup/fee-inclusive", body, QUICK_READ_MS + 20_000, wallet = scope?.wallet, origin = origin)) {
             is TillResult.Err -> TopUpReply.Failed(r.error)
             is TillResult.Ok -> parseTopUp(r.value.status, r.value.body)
         }
@@ -198,6 +236,7 @@ class UrlConnectionTransport : Transport {
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             for ((k, v) in headers) c.setRequestProperty(k, v)
+            c.instanceFollowRedirects = false // The paired address is the only permitted recipient.
             c.requestMethod = method
             c.connectTimeout = connectMs
             c.readTimeout = readMs
@@ -219,7 +258,7 @@ class UrlConnectionTransport : Transport {
                 val status = c.responseCode
                 val stream = if (status >= 400) c.errorStream else c.inputStream
                 val text = stream?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
-                return RawResponse(status, text)
+                return RawResponse(status, text, c.getHeaderField("X-Fedimint-Wallet"))
             } catch (e: SocketTimeoutException) {
                 throw e
             } catch (e: IOException) {
@@ -336,7 +375,18 @@ internal fun parseSales(body: String): TillResult<SalesList> = try {
  * A till from before these fields sends neither, and a value that is not a number reads as
  * absent: nothing on hold, no date.
  */
-internal fun parseCardBalance(httpStatus: Int, body: String): BalanceResult = try {
+private fun holderBinding(o: JSONObject, shortId: String?, till: String, wallet: String?): HolderPINBinding? {
+    if (wallet != null && !wallet.matches(Regex("[0-9a-f]{64}"))) throw JSONException("Malformed wallet ID")
+    if (!o.has("card_version") && !o.has("holder_pin_required")) return null
+    val version = o.opt("card_version") as? String ?: throw JSONException("Missing card version")
+    val required = o.opt("holder_pin_required") as? Boolean ?: throw JSONException("Missing PIN policy")
+    if (shortId == null || !shortId.matches(Regex("[0-9a-f]{8}"))) throw JSONException("Invalid card identifier")
+    if (version != "4.1" && required) throw JSONException("Inconsistent PIN policy")
+    if (version !in setOf("4.0", "4.1")) return null
+    return HolderPINBinding(shortId, required, till, wallet)
+}
+
+internal fun parseCardBalance(httpStatus: Int, body: String, till: String = "", wallet: String? = null): BalanceResult = try {
     val o = JSONObject(body)
     if (!o.optBoolean("ok", false)) {
         // A card error or a missing card is a normal answer from this route, not a parse failure.
@@ -357,6 +407,7 @@ internal fun parseCardBalance(httpStatus: Int, body: String): BalanceResult = tr
                 o.optL("live_msat"), rows, free, shortId,
                 strandedMsat = (o.opt("stranded_msat") as? Number)?.toLong() ?: 0,
                 strandedUntilMs = (o.opt("stranded_until_ms") as? Number)?.toLong(),
+                holderPIN = holderBinding(o, shortId, till, wallet),
             )
         )
     }

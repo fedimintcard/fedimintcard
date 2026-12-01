@@ -44,7 +44,15 @@ data class CardBalance(
      * when there is no date to wait for, or the till does not say.
      */
     val strandedUntilMs: Long? = null,
+    val holderPIN: HolderPINBinding? = null,
 )
+
+data class HolderPINBinding(val shortId: String, val first: Boolean, val till: String, val wallet: String?)
+sealed class HolderPINReply {
+    object Confirmed : HolderPINReply()
+    object Uncertain : HolderPINReply()
+    data class Declined(val message: String) : HolderPINReply()
+}
 
 data class ChargeReceipt(
     val saleId: Long,
@@ -94,6 +102,7 @@ enum class ChargeErrorCode(val wire: String) {
     UNDECIDED("undecided"),
     RECOVERING("recovering"),
     CONFLICT("conflict"),
+    HOLDER_PIN_REQUIRED("holder_pin_required"),
     PIN_REQUIRED("pin_required"),
     WRONG_PIN("wrong_pin"),
     /** The card is serving its PIN wait; tap again to finish it (`wait_s`). */

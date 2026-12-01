@@ -402,8 +402,21 @@ async fn cashout_produces_ecash_the_stock_client_reissues() -> anyhow::Result<()
     let other = f.fed.new_client().await;
     let other = Wallet::from_client(other).await?;
     other.mint()?.validate_notes(&oob)?;
-    let imp = other.import(&ecash).await?;
+    // Overlapping calls to receive the same normal export follow the same wallet operation.
+    // Each caller returns only after the recipient can see its eCash.
+    let receive = || async {
+        let imp = other.import(&ecash).await?;
+        let balance = other.balance_msat().await?;
+        anyhow::Ok((imp, balance))
+    };
+    let (a, b) = tokio::try_join!(receive(), receive())?;
+    assert_ne!(a.0.already, b.0.already);
+    let ((imp, first_balance), (again, replay_balance)) = if a.0.already { (b, a) } else { (a, b) };
     assert_eq!(imp.face.msats, face);
+    assert_eq!(again.face.msats, face);
+    assert_eq!(again.fee_msat, 0);
+    assert_eq!(first_balance, face - imp.fee_msat);
+    assert_eq!(replay_balance, first_balance);
     // Independent lower bound on that client's own reissue fees: one input fee per note.
     let fc = &other.mint_cfg.fee_consensus;
     let input_fees: u64 = oob.notes().iter_items().map(|(a, _)| fc.fee(a).msats).sum();
@@ -693,14 +706,13 @@ fn store_tx(f: &mut Fx, tx: &Transaction) -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rejected_resubmission_does_not_abandon_a_confirmed_original() -> anyhow::Result<()> {
+async fn damaged_replay_recovers_a_confirmed_original_once() -> anyhow::Result<()> {
     let mut f = fx(true, Amount::from_sats(10_000)).await?;
     topup(&mut f.cw, &[1 << 20]).await?;
     f.cw.crash_point = Some(CrashPoint::AfterSubmit);
     assert!(f.cw.spend(100_000).await.is_err());
-    // The stored bytes now describe a different transaction (new txid, same input): resubmitting
-    // them is rejected, as an older federation might reject a duplicate. The recorded txid is
-    // the one the federation did accept, and that confirmation wins.
+    // The replay copy describes a different transaction. The recorded ID still identifies
+    // the original payment that the federation accepted.
     let mut tx = stored_tx(&f)?;
     tx.nonce = [7; 8];
     store_tx(&mut f, &tx)?;
@@ -711,7 +723,38 @@ async fn rejected_resubmission_does_not_abandon_a_confirmed_original() -> anyhow
     assert_eq!(b.recovered.abandoned, 0);
     assert!(b.unresolved.is_empty(), "{:?}", b.recovered.errors);
     assert!(b.recovered.notes_live >= 1 && b.recovered.till_received >= 100_000);
+    let credit = f.cw.wallet.balance_msat().await?;
+    restart(&mut f)?;
+    let again = f.cw.balance().await?;
+    assert!(again.unresolved.is_empty());
+    assert_eq!(again.recovered.till_received, 0);
+    assert_eq!(f.cw.wallet.balance_msat().await?, credit);
     drop(f.fed);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_replay_keeps_an_unconfirmed_original_pending() -> anyhow::Result<()> {
+    let mut f = fx(true, Amount::from_sats(10_000)).await?;
+    topup(&mut f.cw, &[1 << 20]).await?;
+    f.cw.crash_point = Some(CrashPoint::BeforeSubmit);
+    assert!(f.cw.spend(100_000).await.is_err());
+    let mut tx = stored_tx(&f)?;
+    tx.nonce = [7; 8];
+    store_tx(&mut f, &tx)?;
+    f.cw.store.state.pending_txs[0].submitted = true;
+    f.cw.store.save()?;
+    restart(&mut f)?;
+    let original = f.cw.store.state.pending_txs[0].txid.clone();
+    let balance = f.cw.wallet.balance_msat().await?;
+    let recovered = f.cw.resolve_pending(Duration::from_millis(100)).await?;
+    assert_eq!(recovered.abandoned, 0);
+    assert_eq!(recovered.till_received, 0);
+    assert_eq!(f.cw.store.state.pending_txs.len(), 1);
+    let pending = &f.cw.store.state.pending_txs[0];
+    assert_eq!(pending.txid, original);
+    assert!(!pending.accepted);
+    assert_eq!(f.cw.wallet.balance_msat().await?, balance);
     Ok(())
 }
 
@@ -783,6 +826,9 @@ async fn slot_limits_follow_the_card_size() -> anyhow::Result<()> {
 struct Shared(Rc<RefCell<SoftCard>>);
 
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(slot)
     }

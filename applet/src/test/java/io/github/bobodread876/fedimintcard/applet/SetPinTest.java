@@ -94,7 +94,8 @@ class SetPinTest {
         assertSw(0x6985, c.tx(SET_PIN, 0, PIN), "no registry key");
         assertSw(0x9000, c.tx(SET_REGISTRY_KEY, 0, TEST_REGISTRY_KEY));
         c.genKey(0);
-        assertSw(0x9000, c.tx(SET_NOTE, 0, c.note(0, 1000)));
+        assertSw(0x6984, c.tx(SET_NOTE, 0, c.note(0, 1000)));
+        ((byte[]) c.field("state"))[0] = ST_NOTE; // injected inconsistent card
         assertSw(0x6985, c.tx(SET_PIN, 0, PIN), "a note");
         ((byte[]) c.field("state"))[0] = ST_CHANGE;   // REFLECTION: change owed to the slot
         assertSw(0x6985, c.tx(SET_PIN, 0, PIN), "change owed");
@@ -116,13 +117,14 @@ class SetPinTest {
         Object ecdh = get(s, SchnorrHW.class, "ecdh");
         Lying lying = new Lying(KeyAgreement.ALG_EC_SVDP_DH_PLAIN_XY);
         set(s, SchnorrHW.class, "ecdh", lying);
-        c.certify();
-        assertSw(0x6F00, c.tx(SET_PIN, 0, PIN), "a chip whose key agreement answers otherwise takes no PIN");
+        assertSw(0x9000, c.tx(0x30, 0, null));
+        assertSw(0x6F00, c.tx(0x31, 0, TEST_CERT), "a chip whose key agreement answers otherwise takes no PIN");
         assertTrue(lying.calls > 0, "the check asked the engine");
         assertEquals(0, c.pinState());
         assertNull(c.field("workKeys"));
         for (byte b : (byte[]) c.field("newPin")) assertEquals(0, b);
         set(s, SchnorrHW.class, "ecdh", ecdh);
+        c.certify();
         assertSw(0x9000, c.tx(SET_PIN, 0, PIN));
     }
 
@@ -144,8 +146,8 @@ class SetPinTest {
             Lying lying = new Lying(alg);
             lying.onFirst = () -> { seen[0] = newPin.clone(); seen[1] = eng.powers; seen[2] = sq.mod; };
             set(s, SchnorrHW.class, which, lying);
-            c.certify();
-            assertSw(0x6F00, c.tx(SET_PIN, 0, PIN), which + ": a chip whose engine answers otherwise takes no PIN");
+            assertSw(0x9000, c.tx(0x30, 0, null));
+            assertSw(0x6F00, c.tx(0x31, 0, TEST_CERT), which + ": a chip whose engine answers otherwise takes no PIN");
             assertTrue(lying.calls > 0, which + ": the check asked the engine");
             for (byte b : (byte[]) seen[0]) assertEquals(0, b, which + ": the PIN was not copied in before the check");
             assertEquals(0, seen[1], which + ": the signer's set-up had not run before the check");
@@ -155,6 +157,7 @@ class SetPinTest {
             assertEquals(0, c.pinState());
             assertNull(c.field("workKeys"));
             set(s, SchnorrHW.class, which, real);
+            c.certify();
             assertSw(0x9000, c.tx(SET_PIN, 0, PIN));
             assertTrue(s.chipMul, which + ": with the engine right, SET_PIN runs the set-up");
         }

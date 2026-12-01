@@ -74,7 +74,7 @@ export const SETUP = {
   reviewHelp:
     'Check the batch before it starts. Starting records the batch with the registry and opens the card loop; nothing is written to a card until you hold one to the phone.',
   reviewLine: (count: number) =>
-    `Start opens the loop for ${count} ${count === 1 ? 'card' : 'cards'} and gets ready for card 1: have it in hand. Each card is installed, keyed and given its PIN in one tap, with no money on it.`,
+    `Start opens the loop for ${count} ${count === 1 ? 'card' : 'cards'} and gets ready for card 1: have it in hand. Each card leaves empty. Its holder chooses a PIN at the first top-up.`,
   edit: 'Edit batch',
   start: 'Start batch',
   startFailed: 'The batch could not start.',
@@ -173,7 +173,7 @@ export const CALM = {
   pinNotSet: 'The card was installed, but its keys or its PIN did not finish.',
   noManagerKeys: 'Ops did not answer this card\'s manager keys, so nothing was written.',
   needsReset: 'The card has a PIN this phone cannot prove, so it was not finished.',
-  outboxPending: 'Some rows have not reached the registry yet. They retry on their own.',
+  outboxPending: 'Keep pending cards until the registry confirms them. Registration retries while you are signed in.',
 } as const;
 
 /** What the card is now, after each stop. The second half of "what happened". */
@@ -215,9 +215,9 @@ export const SUMMARY = {
   empty: 'No cards this batch yet.',
   notReached: (left: number) =>
     `${left} ${left === 1 ? 'card was' : 'cards were'} not attempted.`,
-  pendingRetry: 'Some rows have not reached the registry yet. They retry on their own.',
+  pendingRetry: 'Keep pending cards until the registry confirms them. Registration retries while you are signed in.',
   pendingNote:
-    'Some rows have not reached the registry. Closing now ends the batch; they keep retrying in the background.',
+    'Keep pending cards. Setup retries saved registrations when this operator signs in to the same registry.',
   acknowledge: 'Acknowledge stop',
   close: 'Close batch',
   closeAnyway: 'Close anyway',
@@ -345,7 +345,7 @@ export const RESET = {
   blockedConfirmed: 'Confirmed. Hold the card to the phone to reset it.',
   noHolderPinTitle: 'No PIN needed',
   noHolderPinBody:
-    'This card was never finished, so it has no holder PIN to ask for. Ops shows nothing on it and its chip is yours. Hold the card to the phone to reset it.',
+    'The registry has no holder PIN recorded for this card. Ops shows nothing on it and its chip is yours. Hold the card to the phone to reset it.',
   reset: 'Reset this card',
   resetting: 'Keep the card still…',
   stop: 'Stop',

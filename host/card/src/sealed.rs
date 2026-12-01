@@ -223,6 +223,26 @@ pub struct TrustedCard {
 }
 
 impl TrustedCard {
+    /// Prove the certified key is present for this invocation. A new OS nonce makes each
+    /// challenge single-use; the domain and operation bind the answer to this host action.
+    pub fn prove_presence(&self, card: &mut dyn Card, operation: &[u8]) -> Result<()> {
+        use rand::RngCore as _;
+        let mut nonce = [0u8; 32];
+        rand::rngs::OsRng.try_fill_bytes(&mut nonce).context("obtaining card challenge entropy")?;
+        let challenge: [u8; 32] =
+            Sha256::new().chain_update(b"fedimintcard/online-possession/v1").chain_update(nonce).chain_update(operation).finalize().into();
+        let signature = match card.attest(&challenge) {
+            Err(e) if status_word(&e).is_some() => return Err(untrusted("card refused the possession challenge")),
+            result => result?,
+        };
+        self.cert.verify_attest(&challenge, &signature).map_err(|e| untrusted(format!("card possession check failed: {e:#}")))
+    }
+
+    /// The complete registered identity, including replacement of an empty card's attestation key.
+    pub fn identity(&self) -> String {
+        format!("{}/{}", self.slot0, hex::encode(self.cert.attest_key))
+    }
+
     pub fn certificate(&self) -> &Certificate {
         &self.cert
     }

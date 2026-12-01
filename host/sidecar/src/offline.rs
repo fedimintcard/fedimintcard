@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use crate::sales::SalesStore;
+use anyhow::{Context, Result};
 use fedimint_card_pos_core::charge::{Env, Pin, TillOuts, resume_signing};
 use serde_json::{Value, json};
 
@@ -293,7 +294,7 @@ pub struct Sent {
 
 /// Report every queued charge (only those of `short_id`, when given) to the registry and write
 /// it into its card's file. Stops at the first unanswered call: the registry is down again.
-pub async fn report(off: &Offline, ops: &Ops, short_id: Option<&str>, sent: &mut Sent) {
+pub async fn report(off: &Offline, ops: &Ops, keys: &crate::pool::TillKeys, short_id: Option<&str>, sent: &mut Sent) {
     let queued: Vec<OfflineCharge> = off
         .queue
         .lock()
@@ -304,7 +305,24 @@ pub async fn report(off: &Offline, ops: &Ops, short_id: Option<&str>, sent: &mut
         .filter(|c| c.state == ChargeState::Queued && short_id.is_none_or(|s| s == c.short_id))
         .cloned()
         .collect();
-    for c in queued {
+    for mut c in queued {
+        let hold = match crate::pool::report_coverage(&c, keys) {
+            Ok(funding) => {
+                c.fees_msat = funding.fees;
+                c.fee_margin_msat = funding.margin;
+                funding.hold
+            }
+            Err(detail) => Some(format!("Signed payment retained for reconciliation: {detail}")),
+        };
+        if let Some(detail) = hold {
+            if c.detail.as_ref() != Some(&detail)
+                && let Err(e) = off.queue.lock().unwrap().set(&c.txid, |entry| entry.detail = Some(detail.clone()))
+            {
+                sent.errors.push(format!("{}: {e:#}", c.txid));
+            }
+            sent.errors.push(format!("{}: {detail}", c.txid));
+            continue;
+        }
         match ops.client.offline_charge(&c.short_id, &c.report_body()).await {
             Ok(OfflineAnswer::Recorded(_)) => {
                 // Into the card's file first, then the queue: a crash between them repeats the
@@ -313,7 +331,12 @@ pub async fn report(off: &Offline, ops: &Ops, short_id: Option<&str>, sent: &mut
                     sent.errors.push(format!("{}: {e:#}", c.txid));
                     continue;
                 }
-                match off.queue.lock().unwrap().set(&c.txid, |x| x.state = ChargeState::Reported) {
+                match off.queue.lock().unwrap().set(&c.txid, |x| {
+                    x.state = ChargeState::Reported;
+                    x.detail = None;
+                    x.fees_msat = c.fees_msat;
+                    x.fee_margin_msat = c.fee_margin_msat;
+                }) {
                     Ok(()) => sent.reported.push(c.txid.clone()),
                     Err(e) => sent.errors.push(format!("{}: {e:#}", c.txid)),
                 }
@@ -401,9 +424,11 @@ fn write_into_card_file(ops: &Ops, c: &OfflineCharge) -> Result<()> {
             submitted: true,
             accepted: false,
             ops_unconfirmed: false,
+            federation_rejected: false,
             inputs: c.inputs.iter().map(|i| i.nonce.clone()).collect(),
             client_ref: c.client_ref.clone(),
             price_msat: c.price_msat,
+            received_msat: None,
             ts_unix_ms: c.ts_unix_ms,
             overpay_msat: c.overpay_msat,
             fees_msat: c.fees_msat,
@@ -417,7 +442,7 @@ fn write_into_card_file(ops: &Ops, c: &OfflineCharge) -> Result<()> {
 /// Settle every reported charge: load its card from the registry, let `resolve_pending` send it
 /// to the federation and collect its outputs, and deliver the outcome. A charge the federation
 /// rejected is a double spend. Answers per charge what became of it; the caller records sales.
-pub async fn settle(cw: &mut CardWallet, off: &Offline, ops: &Ops, sent: &mut Sent) {
+pub async fn settle(cw: &mut CardWallet, off: &Offline, ops: &Ops, sales: &Mutex<SalesStore>, sent: &mut Sent) {
     let reported: Vec<OfflineCharge> =
         off.queue.lock().unwrap().file.charges.iter().filter(|c| c.state == ChargeState::Reported).cloned().collect();
     let mut cards: Vec<String> = reported.iter().map(|c| c.short_id.clone()).collect();
@@ -436,33 +461,85 @@ pub async fn settle(cw: &mut CardWallet, off: &Offline, ops: &Ops, sent: &mut Se
             }
         };
         let abandoned_before = cw.abandoned.len();
-        if let Err(e) = cw.resolve_pending(SEND_TIMEOUT).await {
-            sent.errors.push(format!("card {id}: {e:#}"));
+        match cw.resolve_pending(SEND_TIMEOUT).await {
+            Ok(report) => sent.errors.extend(report.errors),
+            Err(e) => sent.errors.push(format!("card {id}: {e:#}")),
         }
-        let abandoned: Vec<String> = cw.abandoned[abandoned_before..].to_vec();
-        let still: Vec<String> = cw.store.state.pending_txs.iter().map(|p| p.txid.clone()).collect();
-        Ops::finish(cw, base).await;
+        let abandoned = cw.abandoned[abandoned_before..].to_vec();
+        let mut restore = Vec::new();
         for c in reported.iter().filter(|c| c.short_id == id) {
-            if still.contains(&c.txid) {
+            if cw.store.state.pending_txs.iter().any(|p| p.txid == c.txid) {
                 continue;
             }
-            let r = if abandoned.contains(&c.txid) {
-                sent.rejected.push(c.txid.clone());
-                off.queue.lock().unwrap().set(&c.txid, |x| {
-                    x.state = ChargeState::Rejected;
-                    x.detail = Some(
-                        "the federation rejected it: an input spent elsewhere, or a fee it no longer covers; the card's notes and \
-                         change slots are released at its next online tap"
-                            .into(),
-                    );
-                })
+            // A restart may have removed the card-side transaction before it could update the
+            // queue. Absence alone cannot establish either a receipt or a loss.
+            let rejected = if abandoned.contains(&c.txid) {
+                true
+            } else if !cw.store.state.host_pending.iter().any(|h| h.group == c.txid)
+                && sales.lock().unwrap().file.wallet_credits.get(&c.txid).is_some_and(|credit| credit.notes_msat == c.till_msat)
+            {
+                false
             } else {
-                sent.settled.push(c.txid.clone());
-                off.queue.lock().unwrap().commit(|f| f.charges.retain(|x| x.txid != c.txid))
+                // Historical entries without a definite result retain the output secrets. An
+                // included transaction can safely resume its idempotent wallet reissue.
+                if let Ok(txid) = c.txid.parse::<fedimint_core::TransactionId>()
+                    && tokio::time::timeout(PROBE_TIMEOUT, cw.wallet.client.api().await_transaction(txid))
+                        .await
+                        .is_ok_and(|confirmed| confirmed == txid)
+                {
+                    restore.push(c);
+                }
+                continue;
             };
-            if let Err(e) = r {
+            match finish_reported(off, sales, c, rejected) {
+                Ok(()) if rejected => sent.rejected.push(c.txid.clone()),
+                Ok(()) => sent.settled.push(c.txid.clone()),
+                Err(e) => sent.errors.push(format!("{}: {e:#}", c.txid)),
+            }
+        }
+        Ops::finish(cw, base).await;
+        for c in restore {
+            if let Err(e) = write_into_card_file(ops, c) {
                 sent.errors.push(format!("{}: {e:#}", c.txid));
             }
         }
+    }
+}
+
+/// Save the merchant receipt first. If a queue write fails, both writes are idempotent.
+fn finish_reported(off: &Offline, sales: &Mutex<SalesStore>, c: &OfflineCharge, rejected: bool) -> Result<()> {
+    let mut ledger = sales.lock().unwrap();
+    if !ledger.file.sales.iter().any(|sale| sale.txid == c.txid) {
+        ledger.append(crate::till::offline_sale(c))?;
+    }
+    let received = ledger.file.wallet_credits.get(&c.txid).map(|credit| credit.notes_msat);
+    anyhow::ensure!(
+        if rejected { received.is_none() } else { received == Some(c.till_msat) },
+        "offline outcome disagrees with the measured wallet receipt"
+    );
+    ledger
+        .update(&c.txid, |sale| {
+            if rejected {
+                sale.rejected = true;
+            } else {
+                sale.collection_pending = false;
+                sale.received_msat = c.till_msat;
+                sale.fees_msat = c.fees_msat;
+            }
+        })?
+        .context("missing offline receipt")?;
+    drop(ledger);
+    let mut queue = off.queue.lock().unwrap();
+    if rejected {
+        queue.set(&c.txid, |entry| {
+            entry.state = ChargeState::Rejected;
+            entry.detail = Some("The federation rejected this payment. The card's slots can be released at its next online tap.".into());
+        })
+    } else {
+        // Persist the receipt and output ownership before dropping the last signed copy.
+        if !c.pool.is_empty() {
+            crate::pool::reconcile(&queue, &mut off.pool.lock().unwrap())?;
+        }
+        queue.commit(|f| f.charges.retain(|x| x.txid != c.txid))
     }
 }

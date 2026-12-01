@@ -155,6 +155,26 @@ struct PinScreen: View {
     }
 }
 
+struct HolderPINScreen: View {
+    @EnvironmentObject var pos: PosController
+    let step: HolderPINStep
+    let mismatch: Bool
+    var body: some View {
+        VStack(spacing: 4) {
+            Text(step.rawValue).font(Fig.extraBold(28)).foregroundStyle(Palette.ink)
+            Text(mismatch ? "The entries differed. Start again." : "Use four to eight digits.")
+                .font(Fig.regular(16)).foregroundStyle(mismatch ? Palette.bad : Palette.mist)
+            PadStack(onKey: { pos.pinKey($0) }) {
+                Text(String(repeating: "●", count: pos.pinLength)).font(Fig.extraBold(48)).foregroundStyle(Palette.ink)
+                    .accessibilityLabel("\(pos.pinLength) digits entered")
+            }
+            Button(step == .confirm ? "Tap to save PIN" : "Continue") { pos.send(.pinConfirmed) }
+                .buttonStyle(GoldButtonStyle(enabled: pos.pinComplete)).disabled(!pos.pinComplete)
+            Button("Cancel") { pos.send(.cancelPressed) }.buttonStyle(GhostButtonStyle())
+        }
+    }
+}
+
 struct TapScreen: View {
     @EnvironmentObject var pos: PosController
     let title: String
@@ -509,6 +529,7 @@ struct BalanceErrorScreen: View {
 
 /// Shown to the holder, so money only, in plain words.
 struct BalanceScreen: View {
+    @ScaledMetric(relativeTo: .title3) var firstPINLabelSize = 20.0
     @EnvironmentObject var pos: PosController
     /// What the card can pay.
     let liveMsat: Int64
@@ -548,16 +569,31 @@ struct BalanceScreen: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label)
             Spacer()
-            Text("Back to the amount in \(pos.balanceCountdown) s").font(Fig.regular(14)).foregroundStyle(Palette.dim).padding(.bottom, 12)
+            Text(pos.flow.needsFirstPIN ? "Choose your PIN before adding money to this card." : "Back to the amount in \(pos.balanceCountdown) s")
+                .font(Fig.regular(14)).foregroundStyle(Palette.dim).multilineTextAlignment(.center).padding(.bottom, 12)
             if let w = waiting {
                 Button("Load waiting top-up · \(formatSats(w.amountMsat)) sats") { pos.send(.loadWaitingPressed) }
                     .buttonStyle(GoldButtonStyle())
                     .padding(.bottom, 12)
                     .transition(.opacity)
             }
-            HStack(spacing: 12) {
-                Button("Charge card") { pos.send(.chargeCardPressed) }.buttonStyle(OutlineButtonStyle())
-                Button("Top up card") { pos.send(.topUpPressed) }.buttonStyle(GoldButtonStyle())
+            if pos.flow.needsFirstPIN {
+                Button { pos.send(.topUpPressed) } label: {
+                    Text("Choose card PIN")
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(GoldButtonStyle(labelSize: firstPINLabelSize))
+            } else {
+                HStack(spacing: 12) {
+                    Button("Charge card") { pos.send(.chargeCardPressed) }.buttonStyle(OutlineButtonStyle())
+                    Button("Top up card") { pos.send(.topUpPressed) }.buttonStyle(GoldButtonStyle())
+                }
+            }
+            if pos.flow.holderBinding?.first == false {
+                Button("Change PIN") { pos.send(.changePINPressed) }.buttonStyle(GhostButtonStyle())
             }
             Button("Done") { pos.send(.donePressed) }.buttonStyle(GhostButtonStyle()).padding(.top, 4)
         }

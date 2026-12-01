@@ -27,6 +27,60 @@ final class PosFlowTests: XCTestCase {
 
     private func signingId(_ f: PosFlow) -> Int { if case .signing(_, let id, _, _) = f.state { return id }; return -1 }
 
+    private func showHolder(_ f: PosFlow, first: Bool) {
+        f.dispatch(.cardBalanceOpened)
+        guard case .startBalanceRead(let id)? = f.dispatch(.cardPresent).first else { return XCTFail() }
+        let b = HolderPINBinding(shortID: "01234567", first: first, wallet: nil, till: "https://till.test")
+        f.dispatch(.balanceDone(readId: id, result: .read(CardBalance(liveMsat: 0, notes: [], freeSlots: [], shortId: b.shortID, holderPIN: b))))
+    }
+
+    func testBalanceWaitsForFirstPINButActivatedCardsStillTimeOut() {
+        for isNew in [true, false] {
+            let f = flow()
+            showHolder(f, first: isNew)
+            guard case .balanceShown(let id, _, _, _, _) = f.state else { return XCTFail() }
+            XCTAssertEqual(f.needsFirstPIN, isNew)
+            f.dispatch(.balanceExpired(readId: id))
+            if isNew {
+                f.dispatch(.topUpPressed)
+                XCTAssertEqual(f.state, .holderEntry(.new, mismatch: false))
+            } else {
+                XCTAssertEqual(f.state, .entering)
+            }
+        }
+    }
+
+    func testFirstHolderPINNeedsConfirmationSameCardAndSuccessfulReplyBeforeFunding() {
+        let f = flow()
+        showHolder(f, first: true)
+        f.dispatch(.topUpPressed)
+        XCTAssertEqual(f.state, .holderEntry(.new, mismatch: false))
+        typePin(f, "0123"); f.dispatch(.pinConfirmed)
+        typePin(f, "0124"); XCTAssertTrue(f.dispatch(.pinConfirmed).isEmpty)
+        XCTAssertEqual(f.state, .holderEntry(.new, mismatch: true))
+        XCTAssertFalse(f.holdsPin)
+        typePin(f, "0123"); f.dispatch(.pinConfirmed)
+        typePin(f, "0123")
+        guard case .startCardSession(.holderPIN)? = f.dispatch(.pinConfirmed).first else { return XCTFail() }
+        guard case .setHolderPIN(let job, let b, let old, let pin)? = f.dispatch(.cardPresent).first else { return XCTFail() }
+        XCTAssertEqual(b.shortID, "01234567"); XCTAssertNil(old); pin.wipe()
+        f.dispatch(.holderReply(job + 1, .confirmed)); XCTAssertEqual(f.state, .holderWriting(job))
+        f.dispatch(.holderReply(job, .confirmed)); XCTAssertEqual(f.state, .topUpEntering)
+        XCTAssertEqual(f.topUpCard, "01234567")
+    }
+
+    func testHolderChangeAsksForExistingPINAndDropsDigitsOnBackground() {
+        let f = flow()
+        showHolder(f, first: false)
+        f.dispatch(.changePINPressed)
+        XCTAssertEqual(f.state, .holderEntry(.old, mismatch: false))
+        typePin(f, "0123"); f.dispatch(.pinConfirmed)
+        typePin(f, "1234"); f.dispatch(.pinConfirmed)
+        XCTAssertTrue(f.holdsPin)
+        f.dispatch(.backgrounded)
+        XCTAssertFalse(f.holdsPin); XCTAssertEqual(f.state, .entering)
+    }
+
     func testHappyPath() {
         let f = flow()
         f.dispatch(.chargePressed)

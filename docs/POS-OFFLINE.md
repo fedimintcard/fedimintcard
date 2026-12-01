@@ -164,9 +164,11 @@ from backups (`isExcludedFromBackup`). Both are read back at every launch before
 offline stays off, and Settings says why, when either does not hold. The simulator has no data
 protection and reads back no class; a device must read back complete. The store opens once per
 process, off the main thread, and a failure is tried again at the next foreground. The kit is
-`kit.json` in the same directory (written atomically, complete protection), with the till it came
-from: pairing another till drops it; forgetting the till keeps it, for a held sale and for pairing
-that till again. Every call into the core runs on one serial queue of the app's, never on the main
+`kit.json` in the same directory (written atomically, complete protection), with a fingerprint of the till URL and pairing credential.
+Changing either clears the usable kit immediately. The phone must reach the new pairing once
+before it can accept offline payments. Older URL-only kits also require an online refresh after
+upgrade. Forgetting the till retains its bound kit for a held sale or for pairing the same
+credentials again. Queued payment records survive these changes. Every call into the core runs on one serial queue of the app's, never on the main
 queue, where the NFC tag answers; an APDU the card does not answer in 15 s is lost.
 
 **When the phone takes the card.** At `linkFailed` of a charge only, in the same NFC session, when

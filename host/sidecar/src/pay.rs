@@ -217,6 +217,15 @@ impl PayState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PayRec {
     pub pay_id: u64,
+    /// Hash of a random per-payment credential supplied by the initiating POS.
+    /// Never returned in API responses. Older pays require merchant-admin recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_hash: Option<String>,
+    /// Full registered identity bound durably before the originating card charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_attestation: Option<String>,
     pub client_ref: String,
     /// The invoice, as it is paid. It carries the payment secret: never in an answer or a log.
     pub bolt11: String,
@@ -663,6 +672,21 @@ impl Pays {
         self.store.lock().unwrap().put(rec)
     }
 
+    pub(crate) fn bind_payer(&self, id: u64, key: &str, attest: &[u8; 33]) -> Result<()> {
+        let mut rec = self.get(id).context("no payment for card charge")?;
+        if let Some(existing) = &rec.payer_key {
+            anyhow::ensure!(
+                existing == key && rec.payer_attestation.as_deref() == Some(hex::encode(attest).as_str()),
+                "payment was started with a different card"
+            );
+            return Ok(());
+        }
+        rec.payer_key = Some(key.to_owned());
+        rec.payer_attestation = Some(hex::encode(attest));
+        rec.short_id = Some(short_id_of(&key.parse()?));
+        self.write_ahead(&mut rec)
+    }
+
     /// Save what already happened. When the save fails the record is kept in memory, so this
     /// process answers it; a restart settles it again from the wallet or the sales.
     fn record(&self, rec: &mut PayRec) {
@@ -754,7 +778,7 @@ fn undecided(rec: &PayRec, detail: impl std::fmt::Display) -> Reply {
 /// The answer for a pay that is over.
 fn final_reply(rec: &PayRec) -> Reply {
     match rec.state {
-        PayState::Paid => Reply::ok(rec.to_json(true)),
+        PayState::Paid => Reply::ok(rec.to_json(rec.origin_hash.is_some())),
         PayState::PayFailed => about(
             Reply::fail(
                 502,
@@ -844,11 +868,12 @@ async fn advance(h: &TillHandle, pays: &Arc<Pays>, id: u64, mut tap: Option<Tap>
                         return r;
                     }
                     let (pin, link) = (t.pin.clone(), t.link.clone());
-                    let r = h.charge_card(rec.price_msat, charge_ref(&rec.client_ref), pin, link, true).await;
+                    let r = h.charge_card(rec.price_msat, charge_ref(&rec.client_ref), pin, link, (pays.clone(), id)).await;
                     drop(t);
                     if let Some(r) = pays.crash_at(PayCrash::AfterCharge) {
                         return r;
                     }
+                    let rec = pays.get(id).unwrap_or(rec);
                     if let Some(r) = charged(h, pays, rec, r) {
                         return r;
                     }
@@ -1074,11 +1099,26 @@ struct PayReq {
     pin: Option<String>,
 }
 
+const ORIGIN_HEADER: &str = "x-payment-key";
+
+pub(crate) fn origin_hash(headers: &HeaderMap) -> Result<Option<String>, Reply> {
+    use fedimint_core::bitcoin::hashes::{Hash as _, sha256};
+    let Some(raw) = headers.get(ORIGIN_HEADER) else { return Ok(None) };
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(raw.as_bytes(), &mut key)
+        .map_err(|_| Reply::fail(400, "bad_payment_key", "X-Payment-Key must encode a 32-byte random key as hex"))?;
+    Ok(Some(sha256::Hash::hash(&key).to_string()))
+}
+
+pub(crate) fn same_origin(expected: &str, supplied: Option<&str>) -> bool {
+    supplied.is_some_and(|s| crate::pos::token_eq(expected.as_bytes(), s.as_bytes()))
+}
+
 fn unavailable() -> Reply {
     Reply::fail(503, "lightning_unavailable", "this till pays no invoices (the federation has no Lightning module it can use)")
 }
 
-fn unknown_pay() -> Reply {
+pub(crate) fn unknown_pay() -> Reply {
     Reply::fail(404, "unknown_pay", "no such pay on this till")
 }
 
@@ -1088,7 +1128,7 @@ fn now_ms() -> u64 {
 
 /// A pay-scope caller names its card (`X-Card-Link`): without one a pay or a refund would go to
 /// whatever card is on the till's own relay or reader, which is not the app's to charge.
-fn card_link_required() -> Reply {
+pub(crate) fn card_link_required() -> Reply {
     Reply::fail(
         400,
         "card_link_required",
@@ -1107,10 +1147,14 @@ pub async fn pay(State(h): State<TillHandle>, scope: Option<Extension<PayScope>>
     };
     // Closes the link on every answer that never reaches the card.
     let tap = Tap { pin: None, link };
-    pay_on(&h, tap, body).await
+    let origin = match origin_hash(&headers) {
+        Ok(origin) => origin,
+        Err(r) => return r,
+    };
+    pay_on(&h, tap, body, origin).await
 }
 
-async fn pay_on(h: &TillHandle, mut tap: Tap, body: Bytes) -> Reply {
+async fn pay_on(h: &TillHandle, mut tap: Tap, body: Bytes, origin: Option<String>) -> Reply {
     let Some(pays) = h.pays() else { return unavailable() };
     if !pays.cfg.enabled {
         return Reply::fail(503, "pay_disabled", "this till does not pay invoices (TILL_PAY_ENABLED is off)");
@@ -1142,6 +1186,12 @@ async fn pay_on(h: &TillHandle, mut tap: Tap, body: Bytes) -> Reply {
     // the money arrives (`crate::wallet::SpendGuard`). Taken after `admit`, released with it.
     let liability = pays.spend.debit().await;
     let mut existing = pays.store.lock().unwrap().by_ref(&client_ref).cloned();
+    if existing.is_none() && origin.is_none() {
+        return Reply::fail(400, "payment_key_required", "use a new 32-byte random X-Payment-Key and keep it for this payment");
+    }
+    if existing.as_ref().and_then(|r| r.origin_hash.as_deref()).is_some_and(|expected| !same_origin(expected, origin.as_deref())) {
+        return unknown_pay();
+    }
     // A pay whose card was refused, or whose charge a crash cut off: the sales and the card state
     // say whether its charge exists after all (an undecided charge that resolved later). Then it is
     // this pay's charge: the pay goes on from it, never refused for it, never charged again.
@@ -1194,6 +1244,11 @@ async fn pay_on(h: &TillHandle, mut tap: Tap, body: Bytes) -> Reply {
         drop(tap);
         (rec.pay_id, None)
     } else {
+        // A legacy receipt can finish an existing charge. Starting a new charge needs a
+        // bound origin, even when the old client already attempted this invoice.
+        if existing.as_ref().is_some_and(|r| r.origin_hash.is_none()) {
+            return Reply::fail(409, "new_payment_required", "start a new payment with a fresh client reference and payment key");
+        }
         // A new pay, or one whose card is still to be charged: every check that guards the card.
         let now = now_ms();
         let (inv, fee_reserve_msat, margin_msat, price_msat) =
@@ -1233,6 +1288,9 @@ async fn pay_on(h: &TillHandle, mut tap: Tap, body: Bytes) -> Reply {
                 }
                 let rec = PayRec {
                     pay_id: 0,
+                    origin_hash: origin,
+                    payer_key: None,
+                    payer_attestation: None,
                     client_ref,
                     bolt11: inv.bolt11.clone(),
                     payment_hash: inv.payment_hash.clone(),
@@ -1405,9 +1463,19 @@ pub async fn pay_get(
     scope: Option<Extension<PayScope>>,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<PayGetQuery>,
+    headers: HeaderMap,
 ) -> Reply {
     let Some(pays) = h.pays() else { return unavailable() };
     match id.parse::<u64>().ok().and_then(|id| pays.get(id)) {
+        Some(rec)
+            if scope.is_some()
+                && rec
+                    .origin_hash
+                    .as_deref()
+                    .is_none_or(|expected| !same_origin(expected, origin_hash(&headers).ok().flatten().as_deref())) =>
+        {
+            unknown_pay()
+        }
         Some(rec) if scope.is_some() && q.client_ref.as_deref() != Some(rec.client_ref.as_str()) => unknown_pay(),
         // No preimage: it goes only to the caller, in the answer to its POST (and the POST's replay).
         Some(rec) => Reply::ok(rec.to_json(false)),
@@ -1451,21 +1519,67 @@ pub async fn pay_refund(
     if scope.is_some() && !headers.contains_key(crate::till::LINK_HEADER) {
         return card_link_required();
     }
-    let link = match crate::till::link_of(&h, &headers) {
-        Ok(l) => l,
+    let origin = match origin_hash(&headers) {
+        Ok(origin) => origin,
         Err(r) => return r,
     };
-    let r = refund_on(&h, &id, link.clone()).await;
-    // The link lives for one job.
-    if let Some(l) = link {
-        l.close();
+    refund_on(&h, &id, &headers, origin.as_deref(), false).await
+}
+
+/// The authenticated merchant can recover a payment against its independently stored sale.
+/// Both routes use the same recorded payer and the same idempotent refund job.
+pub(crate) async fn admin_refund(State(admin): State<crate::admin::AdminState>, UrlPath(id): UrlPath<String>, headers: HeaderMap) -> Reply {
+    match admin.till().await {
+        Ok(h) => refund_on(&h, &id, &headers, None, true).await,
+        Err(r) => r,
+    }
+}
+
+async fn refund_on(h: &TillHandle, id: &str, headers: &HeaderMap, origin: Option<&str>, admin: bool) -> Reply {
+    let Some(pays) = h.pays() else { return unavailable() };
+    let Some(rec) = id.parse::<u64>().ok().and_then(|id| pays.get(id)) else { return unknown_pay() };
+    if admin {
+        let sales = h.sales();
+        let sales = sales.lock().unwrap();
+        if !sales.find_ref(&charge_ref(&rec.client_ref)).is_some_and(|sale| sale_matches_refund(&rec, sale)) {
+            return Reply::fail(
+                409,
+                "refund_review_required",
+                "the original sale must be verified before a merchant recovery; any outstanding refund stays owed",
+            );
+        }
+    } else if rec.origin_hash.as_deref().is_none_or(|expected| !same_origin(expected, origin)) {
+        return unknown_pay();
+    }
+    let link = match crate::till::link_of(h, headers) {
+        Ok(link) => link,
+        Err(r) => return r,
+    };
+    let r = refund_record(h, pays, rec, link.clone()).await;
+    if let Some(link) = link {
+        link.close();
     }
     r
 }
 
-async fn refund_on(h: &TillHandle, id: &str, link: Option<Link>) -> Reply {
-    let Some(pays) = h.pays() else { return unavailable() };
-    let Some(rec) = id.parse::<u64>().ok().and_then(|id| pays.get(id)) else { return unknown_pay() };
+/// An admin may authorize the loss of a POS credential, never choose another recipient or sale.
+fn sale_matches_refund(rec: &PayRec, sale: &crate::sales::SaleRec) -> bool {
+    !sale.offline
+        && !sale.rejected
+        && !sale.double_spent
+        && !sale.collection_pending
+        && rec.sale_id == Some(sale.id)
+        && rec.txid.as_deref() == Some(sale.txid.as_str())
+        && sale.client_ref.as_deref() == Some(charge_ref(&rec.client_ref).as_str())
+        && rec.short_id.is_some()
+        && rec.short_id == sale.short_id
+        && rec.price_msat == sale.price_msat
+        && rec.received_msat == Some(sale.received_msat)
+        && rec.payer_key.is_some()
+        && rec.payer_attestation.is_some()
+}
+
+async fn refund_record(h: &TillHandle, pays: Arc<Pays>, rec: PayRec, link: Option<Link>) -> Reply {
     match rec.state {
         // Done: answered again without a card.
         PayState::Refunded => return Reply::ok(rec.to_json(false)),
@@ -1624,6 +1738,12 @@ pub(crate) async fn refund_job(
         _ => return not_refundable(&rec),
     }
     let Some(want) = rec.short_id.clone() else { return card_unknown(&rec) };
+    let (Some(original_key), Some(original_attestation)) = (rec.payer_key.clone(), rec.payer_attestation.clone()) else {
+        return about(
+            Reply::fail(409, "refund_review_required", "the original full card identity is missing; the refund stays owed"),
+            &rec,
+        );
+    };
     let mut card = match open() {
         Ok(c) => c,
         Err(e) => return about(error_reply(&e), &rec),
@@ -1648,9 +1768,8 @@ pub(crate) async fn refund_job(
         Err(e) => return about(error_reply(&e), &rec),
     };
     let room = match slots {
-        // Unkeyed slots (split keying) below 24 count: the load keys them at this tap.
-        // `free_slots` lists no slot from 24 up.
-        Ok(f) => (f.free.len() + f.unkeyed_slots.len()) as u32,
+        Ok(f) if card.trusted_slot_keys() => (f.free.len() + f.unkeyed_slots.len()) as u32,
+        Ok(f) => f.free.len() as u32,
         Err(e) => return about(Reply::fail(502, "ops_unreachable", format!("the card's free slots: {e}")), &rec),
     };
     if room == 0 {
@@ -1674,6 +1793,7 @@ pub(crate) async fn refund_job(
         let saved = pays.get(id).unwrap_or(rec);
         return about(Reply::fail(500, "internal", format!("could not record the refund, so nothing was loaded: {e:#}")), &saved);
     }
+    let loader = loader.for_recipient(Some(original_key), None, Some(original_attestation));
     match loader.load(card.as_mut(), &[amount]).await {
         Ok(r) => {
             tracing::info!("pay {id}: loaded {} msat of its refund in {}", r.notes.iter().map(|(_, m)| m).sum::<u64>(), r.txid);
@@ -1748,6 +1868,9 @@ mod tests {
     fn rec(id: u64, state: PayState, created: u64, price: u64) -> PayRec {
         PayRec {
             pay_id: id,
+            origin_hash: None,
+            payer_key: None,
+            payer_attestation: None,
             client_ref: format!("r{id}-{created}-{price}"),
             bolt11: "lnbcrt1".into(),
             payment_hash: format!("{:064x}", created ^ (price << 20)),
@@ -1770,6 +1893,33 @@ mod tests {
             refund_txid: None,
             received_msat: None,
         }
+    }
+
+    #[test]
+    fn admin_recovery_requires_the_original_collected_sale() {
+        let mut p = rec(3, PayState::PayFailed, 1, 100);
+        p.sale_id = Some(8);
+        p.short_id = Some("12345678".into());
+        p.txid = Some("11".repeat(32));
+        p.received_msat = Some(100);
+        let mut sale: crate::sales::SaleRec = serde_json::from_value(serde_json::json!({
+            "id":8,"ts_unix_ms":1,"price_msat":100,"received_msat":100,"overpaid_msat":0,
+            "fees_msat":0,"txid":p.txid,"inputs":[],"change":[],"collection_pending":false,
+            "client_ref":charge_ref(&p.client_ref),"short_id":p.short_id
+        }))
+        .unwrap();
+        // Even the original sale cannot turn a legacy short label into its original certified card.
+        assert!(!sale_matches_refund(&p, &sale));
+        p.origin_hash = Some("22".repeat(32));
+        assert!(!sale_matches_refund(&p, &sale));
+        p.payer_key = Some("33".repeat(32));
+        p.payer_attestation = Some("02".repeat(33));
+        assert!(sale_matches_refund(&p, &sale));
+        sale.collection_pending = true;
+        assert!(!sale_matches_refund(&p, &sale));
+        sale.collection_pending = false;
+        sale.txid = "44".repeat(32);
+        assert!(!sale_matches_refund(&p, &sale));
     }
 
     #[test]
@@ -2042,6 +2192,9 @@ mod tests {
         assert_eq!(v["preimage"], "ab".repeat(32));
         assert!(r.to_json(false).get("preimage").is_none());
         assert_eq!(final_reply(&r).status, 200);
+        assert!(final_reply(&r).body.get("preimage").is_none(), "legacy replay has no verified origin");
+        r.origin_hash = Some("aa".repeat(32));
+        assert_eq!(final_reply(&r).body["preimage"], "ab".repeat(32));
         r.state = PayState::PayFailed;
         let f = final_reply(&r);
         assert_eq!((f.status, f.body["error"].as_str(), f.body["pay_id"].as_u64()), (502, Some("pay_failed"), Some(3)));

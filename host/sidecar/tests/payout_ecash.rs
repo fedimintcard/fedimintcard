@@ -68,13 +68,15 @@ async fn a_tagged_export_and_its_reclaim_are_found_by_their_tags_and_settled_by_
     let tags = vec!["fedimintcard-payout:po_a".to_owned(), "fedimintcard-payout:po_b".to_owned()];
     assert!(find_tagged(&w, &tags).await?.is_empty(), "nothing exported yet");
 
-    let (notes, face) = export_tagged(&w, 10_000_000, &tags[0]).await?;
+    let export = export_tagged(&w, 10_000_000, &tags[0]).await?;
+    let notes = export.notes;
+    let face = export.amount_msat;
     assert_eq!(face, 10_000_000);
     assert_eq!(w.balance_msat().await?, before - 10_000_000);
 
     let found = find_tagged(&w, &tags).await?;
     assert_eq!(found.len(), 1);
-    assert_eq!(found[&tags[0]], Tagged::Export { notes: notes.clone() });
+    assert_eq!(found[&tags[0]], Tagged::Export { notes: notes.clone(), operation_id: export.operation_id.clone() });
 
     // A spend without the tag (the operator's `ecash export`) is not taken for a payout's.
     w.export(5_000_000, false, false).await?;
@@ -110,7 +112,7 @@ async fn the_engine_exports_recovers_a_cut_export_and_reclaims_on_the_tills_wall
 
     // The process stopped after the wallet spent, before `exported` was saved.
     let mut cut = Record::new(Kind::Ecash, Origin::Manual, Some("cut".into()), 7_000_000, 1);
-    let (notes, _) = export_tagged(&w, 7_000_000, &cut.export_tag()).await?;
+    let notes = export_tagged(&w, 7_000_000, &cut.export_tag()).await?.notes;
     cut.state = State::Exporting;
     PayoutStore::open(dir.path())?.insert(cut.clone())?;
     e.sweep(Duration::from_secs(5)).await;

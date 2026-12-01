@@ -15,18 +15,19 @@
  * Left out: password and till-token hashes, sessions, the sign-in budget,
  * applied setup commands, and till claims with their IP budget (`claims.ts`:
  * ten-minute rows whose poll-secret hashes must not leave the object). After a restore, operators sign in again through an
- * OPERATOR_SETUP `recover` and tills are issued new tokens.
+ * OPERATOR_SETUP `recover`, tills receive new tokens, and slot-key writer access is granted
+ * again. Federation configurations and each issued card's key escrow survive the restore.
  */
 import * as age from 'age-encryption';
 
-export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_VERSION = 4;
 /** A backup older than this reads as stale; also allows time for a failed alarm to retry. */
 export const STALE_AFTER_MS = 26 * 60 * 60 * 1000;
 
 export const SNAPSHOT_TABLES = [
   'operators', 'batches', 'cards', 'card_slots', 'card_versions', 'notes', 'card_txs',
   'tills', 'federations', 'federation_keys', 'holder_loads', 'manager_keys', 'card_resets',
-  'offline_reports', 'releases',
+  'offline_reports', 'releases', 'pending_attestations', 'strandings', 'restore_quarantine',
 ] as const;
 /** Columns that never leave the object. */
 const SECRET_COLUMNS = new Set(['password_hash', 'token_hash', 'poll_secret_hash']);
@@ -47,7 +48,13 @@ export function snapshot(storage: DurableObjectStorage, now: number): Snapshot {
       tables[t] = sql
         .exec(`SELECT * FROM ${t}`)
         .toArray()
-        .map(row => Object.fromEntries(Object.entries(row).filter(([k]) => !SECRET_COLUMNS.has(k))));
+        .map(row => {
+          const record = Object.fromEntries(Object.entries(row).filter(([k]) => !SECRET_COLUMNS.has(k)));
+          // Reconciliation rights survive another restore, separately from credentials.
+          // A normal revocation removes the restore-only sentinel before the export.
+          if (t === 'tills') record.restore_receipts = Number(row.revoked_at === null || row.token_hash === 'disabled:restored:' + row.till_id);
+          return record;
+        });
     }
     const v = sql.exec('SELECT version FROM schema_version').one() as {version: number};
     return {snapshot_version: SNAPSHOT_VERSION, created_at: now, schema_version: Number(v.version), tables};

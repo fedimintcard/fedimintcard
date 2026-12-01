@@ -20,12 +20,12 @@ preview_urls = false
 # their sessions. For `wrangler dev`, put OPERATOR_SETUP in .dev.vars; it does
 # not read the shell environment.
 #
-# Each card's card-manager (GlobalPlatform) keys derive from one master, also a
-# secret (src/managerKeys.ts, OPS-PLAN O5): 32 random bytes as 64 hex characters.
+# New GlobalPlatform escrows combine a registry master with per-issuance randomness.
+# CARD_MANAGER_MASTER contains 32 random bytes as 64 hex characters.
 #   openssl rand -hex 32 | npx wrangler secret put CARD_MANAGER_MASTER
 # Without it /registry/manager-keys answers 503 and the phone installs nothing.
-# Keep a copy offline: the escrow in the backup covers every card already
-# issued, the master is what re-derives a set if the escrow is ever lost.
+# Keep the master and encrypted escrow backups separately. Restoring a freshly
+# issued card's keys requires its escrow, even when the master is available.
 #
 # Offline payment certificates (src/offline.ts, docs/OFFLINE-PROTOCOL.md § 2) are signed with
 # CERT_SIGNING_KEY: a P-256 private key, PKCS#8 DER, base64. Tills pin its public point

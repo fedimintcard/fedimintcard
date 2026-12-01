@@ -99,6 +99,7 @@ class OfflineTest {
     @Test
     void aKeyThatHoldsValueIsNeverReplaced() {
         CardTestSupport c = new CardTestSupport();
+        c.setPin(DEFAULT_PIN);
         c.genKey(0);
         c.genKey(1);
         c.genKey(2);
@@ -138,6 +139,7 @@ class OfflineTest {
     @Test
     void setNoteTakesOnlyAKeyedOrChangeSlot() {
         CardTestSupport c = new CardTestSupport();
+        c.setPin(DEFAULT_PIN);
         assertSw(0x6985, c.tx(SET_NOTE, 0, c.note(0, 1000)), "empty");
         c.genKey(0);
         assertSw(0x6A80, c.tx(SET_NOTE, 0, c.note(0, 0)), "no amount");
@@ -153,6 +155,7 @@ class OfflineTest {
     @Test
     void changeIsKeptThenFinishedWithItsOwnAmount() {
         CardTestSupport c = new CardTestSupport();
+        c.setPin(DEFAULT_PIN);
         c.genKey(3);
         byte[] open = changeData(4096);
         assertSw(0x9000, c.tx(SET_CHANGE, 3, open));
@@ -240,6 +243,49 @@ class OfflineTest {
         java.security.spec.ECParameterSpec spec = ap.getParameterSpec(java.security.spec.ECParameterSpec.class);
         ECPoint pt = new ECPoint(new BigInteger(1, Arrays.copyOfRange(w, 1, 33)), new BigInteger(1, Arrays.copyOfRange(w, 33, 65)));
         return KeyFactory.getInstance("EC").generatePublic(new ECPublicKeySpec(pt, spec));
+    }
+
+    @Test
+    void holderPinClosesSetupAndAttestsDistinctStates() throws Exception {
+        for (boolean certificateFirst : new boolean[] {false, true}) {
+            CardTestSupport c = new CardTestSupport();
+            byte[] slot = c.genKey(0);
+            c.genKey(1);
+            byte[] w = c.tx(ATTEST_INIT, 0, null).getData();
+            if (certificateFirst) assertSw(0x9000, c.tx(SET_CERT, 0, TEST_CERT));
+            assertSw(0x9000, c.tx(SET_REGISTRY_KEY, 0, TEST_REGISTRY_KEY));
+            if (!certificateFirst) assertSw(0x9000, c.tx(SET_CERT, 0, TEST_CERT));
+            assertSw(0x6985, c.tx(SET_REGISTRY_KEY, 0, TEST_REGISTRY_KEY));
+            assertSw(0x6985, c.tx(SET_LIMIT, 0, longBytes(1000)));
+            assertSw(0x6985, c.tx(CLA, GEN_KEY, 1, 1, null));
+            assertSw(0x6984, c.tx(SET_NOTE, 1, c.note(1, 1000)));
+            assertSw(0x6A94, c.tx(SET_CHANGE, 1, changeData(1000)));
+            byte[] nonce = h(9);
+            java.security.Signature v = java.security.Signature.getInstance("SHA256withECDSA");
+            for (int phase = 0; phase < 2; phase++) {
+                if (phase == 1) {
+                    c.setPin(DEFAULT_PIN);
+                    assertSw(0x6985, c.tx(0x45, 0, nonce));
+                    c.select();
+                    assertSw(0x6A94, c.tx(0x45, 1, nonce));
+                    c.verifyPin(DEFAULT_PIN);
+                } else {
+                    assertSw(0x6984, c.tx(0x45, 1, nonce));
+                }
+                ResponseAPDU proof = c.tx(0x45, phase, nonce);
+                assertSw(0x9000, proof);
+                v.initVerify(p256(w));
+                v.update(("fedimintcard/pn" + phase).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                v.update(nonce);
+                v.update(slot);
+                byte[] registry = c.tx(0x46, 0, null).getData();
+                assertEquals(33, registry.length);
+                assertEquals(2 | (TEST_REGISTRY_KEY[64] & 1), registry[0]);
+                assertArrayEquals(Arrays.copyOfRange(TEST_REGISTRY_KEY, 1, 33), Arrays.copyOfRange(registry, 1, 33));
+                v.update(registry);
+                assertTrue(v.verify(proof.getData()));
+            }
+        }
     }
 
     @Test

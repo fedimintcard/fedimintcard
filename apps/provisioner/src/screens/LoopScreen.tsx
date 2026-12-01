@@ -174,8 +174,8 @@ export function LoopScreen({
       return;
     }
     const policy = config.pinPolicy;
-    const pin = policy === 'perCard' ? generatePin() : batchPin.value;
-    if (pin === null) {
+    const pin = policy === 'holder' ? null : policy === 'perCard' ? generatePin() : batchPin.value;
+    if (policy !== 'holder' && pin === null) {
       setLine('Set the batch PIN before the first card.');
       return;
     }
@@ -239,7 +239,7 @@ export function LoopScreen({
     let resuming = false;
     // A lost tap whose PIN went out keeps it for the same card's next tap.
     const keepAttempt = () => {
-      if (pinSent && chipSeen !== undefined) {
+      if (pin !== null && pinSent && chipSeen !== undefined) {
         attempted.remember(chipSeen, pin);
       }
     };
@@ -269,6 +269,10 @@ export function LoopScreen({
             offline: {
               limitMsat: dailyLimitOf(config) * 1000,
               registryKey: certKey,
+              beforeCertificate: async slot0 => {
+                if (!chipSeen || !ops.prepareIssuance) throw new Error('missing issuance journal');
+                await ops.prepareIssuance(chipSeen, toHex([...slot0]).toLowerCase());
+              },
               header: anchor,
               certify: async (attestPub, slot0) =>
                 fromHex(await ops.attestCard(shortIdOf(slot0), toHex([...attestPub]), toHex([...slot0]))),
@@ -388,11 +392,11 @@ export function LoopScreen({
       const cardPin = run.finishedWithAttemptedPin && chip ? attempted.forChip(chip) : pin;
       dropAttempt();
       phase = 'done';
-      actions.recordCard({
+      const registration = actions.recordCard({
         ok: true,
         phase,
         pinPolicy: policy,
-        pinState: 'set',
+        pinState: policy === 'holder' ? 'awaitingHolder' : 'set',
         notesIssued: [],
         pubkey,
         slotKeys: setup.keys,
@@ -405,7 +409,12 @@ export function LoopScreen({
         reveal.grant(id, cardPin);
         setShownPin({n: batch.records.length + 1, id, pin: cardPin});
       }
-      setLine(LOOP.finished(id));
+      setLine('Programmed. Checking registration…');
+      if (!(await registration)) {
+        setLine('Registration pending. Keep the card until the registry confirms it.');
+        return;
+      }
+      setLine(policy === 'holder' ? 'Ready for its holder. Choose a PIN at first top-up.' : LOOP.finished(id));
     } catch (e) {
       // No card answered: stopped while waiting, or iOS closed its scan
       // sheet (about a minute) before a card arrived. No card was tried, so
@@ -562,7 +571,7 @@ export function LoopScreen({
             />
           </View>
           <View style={local.tally}>
-            <Tally color={t.accent} label={LOOP.programmed(summary.spendable)} />
+            <Tally color={t.accent} label={LOOP.programmed(summary.spendable + summary.readyForHolder)} />
             <Tally color={stoppedCount > 0 ? t.danger : t.dim} label={LOOP.stopped(stoppedCount)} />
           </View>
         </View>

@@ -15,7 +15,7 @@ test('the adapter signs in, opens a batch, and posts a row at the registry shape
     if (path === '/auth/operator/session') return post({operator_id: 7, token: 'tok-1'});
     // the service wraps both answers: {batch: {...}} and {stored: {...}}
     if (path === '/registry/batches') return post({batch: {batch_id: 42, federation_id: 'f', count: 1, pin_policy: 'batch', load_sha256: 'x', created_at: 0}});
-    if (path === '/registry/cards') return post({stored: {short_id: 'C1', received_at: 1}});
+    if (path === '/registry/cards') return post({stored: {...body, received_at: 1}});
     throw new Error('unexpected ' + path);
   };
   const api = new RegistryStoreApi(new RegistryClient({baseUrl: origin, fetcher}), origin);
@@ -58,7 +58,7 @@ test('a finished card carries its slot keys, 8 or 32; sign-out revokes the token
     });
     if (path === '/auth/operator/session') return post({operator_id: 1, token: 'op_tok'});
     if (path === '/registry/batches') return post({batch: {batch_id: 9}});
-    if (path === '/registry/cards') return post({stored: {}});
+    if (path === '/registry/cards') return post({stored: {...JSON.parse(String(init?.body)), received_at: 1}});
     if (path === '/auth/operator/signout') return post({ok: true});
     throw new Error('unexpected ' + path);
   };
@@ -149,7 +149,7 @@ test('O5: manager keys are checked before they reach a card; a reset completion 
     }
     if (path === '/registry/cards/0a0b0c0d/reset') return post({ok: true, released: true, stranded: {live_notes: 1, pending_notes: 0}});
     if (path === '/registry/batches') return post({batch: {batch_id: 9}});
-    if (path === '/registry/cards') return post({stored: {}});
+    if (path === '/registry/cards') return post({stored: {...JSON.parse(String(init?.body)), received_at: 1}});
     throw new Error('unexpected ' + path);
   };
   const api = new RegistryStoreApi(new RegistryClient({baseUrl: origin, fetcher}), origin);
@@ -194,7 +194,7 @@ test('O5 resume: the check is read strictly, and a resumed row names the short i
     if (path === '/auth/operator/session') return post({operator_id: 1, token: 'op_tok'});
     if (path === '/registry/resume-check') return post(check);
     if (path === '/registry/batches') return post({batch: {batch_id: 9}});
-    if (path === '/registry/cards') return post({stored: {}});
+    if (path === '/registry/cards') return post({stored: {...JSON.parse(String(init?.body)), received_at: 1}});
     throw new Error('unexpected ' + path);
   };
   const api = new RegistryStoreApi(new RegistryClient({baseUrl: origin, fetcher}), origin);

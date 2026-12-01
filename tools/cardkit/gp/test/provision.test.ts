@@ -558,7 +558,7 @@ describe('provision: the Fedimint card', () => {
   });
 
   it('loads in smaller blocks when the plan says so', async () => {
-    const loadFile = assetOf(1000);
+    const loadFile = {...assetOf(1000), appletMinor: 1};
     const card = new FakeCard();
     const r = await provision(
       card.transceive,
@@ -623,7 +623,7 @@ describe('provision: the Fedimint card', () => {
     );
   });
 
-  it('fails verify when SELECT lands on the opener: 9000 with no data is not 04 00', async () => {
+  it('fails verify when SELECT lands on the opener: 9000 with no data is not 04 01', async () => {
     const card = new FakeCard();
     const tx: Transceiver = async apdu => {
       // a card whose card applet was not instantiated: the whole-AID SELECT
@@ -636,7 +636,7 @@ describe('provision: the Fedimint card', () => {
     const r = await provision(tx, PLAN, options());
     assert.equal(r.ok, false);
     assert.equal(r.phase, 'verify');
-    assert.match(r.reason ?? '', /answered .*not 0400/);
+    assert.match(r.reason ?? '', /answered .*not 0401/);
   });
 
   for (const old of [
@@ -657,7 +657,7 @@ describe('provision: the Fedimint card', () => {
       assert.equal(r.phase, 'verify');
       assert.match(
         r.reason ?? '',
-        new RegExp(`answered ${toHex(old)}, not 0400`),
+        new RegExp(`answered ${toHex(old)}, not 0401`),
       );
     });
   }
@@ -695,7 +695,7 @@ describe('provision: the fake card', () => {
     // and the card applet, whose AID also begins with the package's, still answers as itself
     assert.deepEqual(
       await card.transceive(selectAid(CARD_AID)),
-      [0x04, 0x00, 0x90, 0x00],
+      [0x04, 0x01, 0x90, 0x00],
     );
   });
 

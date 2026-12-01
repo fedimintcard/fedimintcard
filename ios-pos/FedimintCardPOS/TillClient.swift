@@ -12,6 +12,7 @@ struct HTTPRequest {
 struct RawResponse: Equatable {
     let status: Int
     let body: Data
+    var wallet: String? = nil
 }
 
 /// How a transport fails. `interrupted`: the request may have reached the till.
@@ -140,10 +141,50 @@ final class TillClient {
         }
     }
 
+    func setHolderPIN(_ binding: HolderPINBinding, old: Pin?, new: Pin, cardLink: String?) async -> HolderPINReply {
+        defer { old?.wipe(); new.wipe() }
+        guard binding.first == (old == nil), let cardLink, !cardLink.isEmpty, let pair = pairing(),
+              pair.baseURL == binding.till, pair.token?.isEmpty == false,
+              let url = URL(string: pair.baseURL),
+              url.scheme == "https" || (url.scheme == "http" && ["127.0.0.1", "::1", "[::1]"].contains(url.host ?? "")) else {
+            return .declined("Use a secure, paired till and tap the card again.")
+        }
+        let path = binding.first ? "/v1/card/first-pin" : "/v1/card/change-pin"
+        var digits = Data("{\"short_id\":\"".utf8)
+        digits.append(contentsOf: binding.shortID.utf8)
+        digits.append(contentsOf: "\",\"new_pin\":\"".utf8)
+        new.withBytes { digits.append(contentsOf: $0) }
+        if let old {
+            digits.append(contentsOf: "\",\"old_pin\":\"".utf8)
+            old.withBytes { digits.append(contentsOf: $0) }
+        }
+        digits.append(contentsOf: "\"}".utf8)
+        var req = request("POST", path, body: digits, timeout: Self.balanceTimeout, cardLink: cardLink)
+        guard req?.url.absoluteString == binding.till + path else { return .declined("Pair the original till and check the balance again.") }
+        req?.headers["X-Fedimint-Wallet"] = binding.wallet
+        digits.resetBytes(in: 0..<digits.count)
+        guard case .success(let result) = await call(req) else { return .uncertain }
+        guard let value = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any] else { return .uncertain }
+        guard result.status == 200, value["short_id"] as? String == binding.shortID,
+              let ok = value["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), ok.boolValue,
+              let set = value["pin_set"] as? NSNumber, CFGetTypeID(set) == CFBooleanGetTypeID(), set.boolValue else {
+            switch value["error"] as? String {
+            case "header_required", "header_rejected": return .declined("Till needs a current Bitcoin header. Try again when the till is online.")
+            case "wrong_recipient": return .declined("Tap the card you checked.")
+            case "wrong_pin": return .declined("The card declined that PIN.")
+            case "pin_wait": return .declined("The card needs a moment before you try its PIN again.")
+            case "card_not_new": return .declined("This card already has a PIN. Check its balance again.")
+            default: return .uncertain
+            }
+        }
+        return .confirmed
+    }
+
     func cardBalance(cardLink: String?) async -> BalanceResult {
-        switch await call(request("POST", "/v1/card/balance", body: Data(), timeout: Self.balanceTimeout, cardLink: cardLink)) {
+        let req = request("POST", "/v1/card/balance", body: Data(), timeout: Self.balanceTimeout, cardLink: cardLink)
+        switch await call(req) {
         case .failure(let e): return .failed(e)
-        case .success(let r): return TillParse.cardBalance(status: r.status, body: r.body)
+        case .success(let r): return TillParse.cardBalance(status: r.status, body: r.body, wallet: r.wallet, till: req.map { String($0.url.absoluteString.dropLast("/v1/card/balance".count)) } ?? "")
         }
     }
 }
@@ -154,11 +195,16 @@ extension TillClient {
     /// Makes a top-up invoice (docs/TOPUP.md). The same `clientRef` answers the same top-up. With
     /// `shortId` the till fits the amount to that card's free slots, or refuses a full card
     /// (`card_full`) before any invoice exists.
-    func createTopUp(amountMsat: Int64, clientRef: String, shortId: String? = nil) async -> TopUpReply<TopUp> {
+    func createTopUp(amountMsat: Int64, clientRef: String, shortId: String? = nil, scope: HolderPINBinding? = nil) async -> TopUpReply<TopUp> {
         var o: [String: Any] = ["amount_msat": amountMsat, "client_ref": clientRef, "fee_quote_version": 1]
         if let shortId { o["short_id"] = shortId }
         let body = try? JSONSerialization.data(withJSONObject: o)
-        switch await call(request("POST", "/v1/topup/fee-inclusive", body: body, timeout: Self.topUpCreateTimeout)) {
+        var req = request("POST", "/v1/topup/fee-inclusive", body: body, timeout: Self.topUpCreateTimeout)
+        if let scope {
+            guard shortId == scope.shortID, req?.url.absoluteString == scope.till + "/v1/topup/fee-inclusive" else { return .failed(.notPaired) }
+            req?.headers["X-Fedimint-Wallet"] = scope.wallet
+        }
+        switch await call(req) {
         case .failure(let e): return .failed(e)
         case .success(let r): return TillParse.topUp(status: r.status, body: r.body)
         }
@@ -226,6 +272,16 @@ extension TillClient {
     }
 }
 
+/// The pairing identifies the only server allowed to receive card traffic and PINs.
+final class PairedTillSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 final class URLSessionTransport: HTTPTransport {
     func send(_ req: HTTPRequest) async throws -> RawResponse {
         var r = URLRequest(url: req.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: req.timeout)
@@ -236,11 +292,12 @@ final class URLSessionTransport: HTTPTransport {
         cfg.timeoutIntervalForRequest = req.timeout
         cfg.timeoutIntervalForResource = req.timeout + 5
         cfg.waitsForConnectivity = false
-        let session = URLSession(configuration: cfg)
+        let session = URLSession(configuration: cfg, delegate: PairedTillSessionDelegate(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, resp) = try await session.data(for: r)
-            return RawResponse(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+            let http = resp as? HTTPURLResponse
+            return RawResponse(status: http?.statusCode ?? 0, body: data, wallet: http?.value(forHTTPHeaderField: "X-Fedimint-Wallet"))
         } catch let e as URLError {
             switch e.code {
             case .timedOut: throw TransportError.timeout
@@ -355,7 +412,7 @@ enum TillParse {
         } catch { return .err(.badResponse((error as? Bad)?.msg ?? "bad json")) }
     }
 
-    static func cardBalance(status: Int, body: Data) -> BalanceResult {
+    static func cardBalance(status: Int, body: Data, wallet: String? = nil, till: String = "") -> BalanceResult {
         do {
             let o = try obj(body)
             if !((o["ok"] as? NSNumber)?.boolValue ?? false) {
@@ -373,7 +430,8 @@ enum TillParse {
             // as absent: nothing on hold, no date.
             return .read(CardBalance(liveMsat: optLong(o, "live_msat"), notes: rows, freeSlots: free, shortId: shortId,
                                      strandedMsat: optLong(o, "stranded_msat"),
-                                     strandedUntilMs: (o["stranded_until_ms"] as? NSNumber)?.int64Value))
+                                     strandedUntilMs: (o["stranded_until_ms"] as? NSNumber)?.int64Value,
+                                     holderPIN: try HolderPINBinding.parse(o, shortID: shortId, wallet: wallet, till: till)))
         } catch {
             if status == 401 { return .refused(code: .unauthorized, detail: "unauthorized") }
             return .failed(.badResponse((error as? Bad)?.msg ?? "bad json"))

@@ -8,24 +8,20 @@
  *
  * - **Derivation.** HKDF-SHA256 over the master (`CARD_MANAGER_MASTER`, a
  *   Worker secret, 32 bytes hex), salt `fedimintcard/card-manager/v<version>`,
- *   info `gp-enc`|`gp-mac`|`gp-dek` followed by the chip id, 16 bytes each:
+ *   info containing the key purpose, chip ID and fresh issuance nonce, 16 bytes each:
  *   the SCP02 3DES keys the J3R180 takes. The chip id is the card's CPLC
- *   (`tools/cardkit/gp/identity.ts`), written by the chip maker, so a chip
- *   reinstalled after a reset gets the same set again; its short id does not
- *   survive the reset.
+ *   (`tools/cardkit/gp/identity.ts`), written by the chip maker. Each new escrow
+ *   uses fresh randomness even when the same operator reissues the same chip.
  * - **Escrow.** The derived bytes are stored with the chip, the operator who
  *   first asked, the key version and when. A repeat for the same chip answers
  *   the stored set, so a phone that lost the answer (or the card's PUT KEY
  *   reply) gets byte-identical keys, and a set never exists on a card without
  *   existing here first. The stored set also outlives a change of master.
- * - **Ownership.** The first operator to ask for a chip owns it. Another
- *   operator gets a 409 that says so and no keys. Not a 404: the caller is
- *   holding the chip, so its existence is no secret, and "no such chip" would
- *   send them looking for a bug instead of the card's owner.
+ * - **Ownership.** A new escrow is bound to its operator. Existing active card
+ *   records and escrows prevent another operator from claiming the chip.
  * - **Release.** A completed reset (`reset.ts`) proves the card is back on the
  *   factory keys and deletes the chip's row in the same transaction, so the
- *   chip is nobody's: the next operator to ask owns it, and gets the same
- *   bytes again from the same master.
+ *   next operator can obtain a fresh set for the chip.
  * - **No master, no keys.** Without the secret this route answers 503 and
  *   nothing else changes, so a deployment can run without it until its first
  *   card is rotated.
@@ -74,17 +70,18 @@ export function parseMaster(hex: string | undefined): Uint8Array | null {
   return out;
 }
 
-/** Pure: the same master, chip and version give the same 48 bytes, forever. */
-export function deriveManagerKeys(master: Uint8Array, chip: string, version = KEY_VERSION): ManagerKeys {
+/** Derive a set for one escrow, retaining the card's existing GP key version. */
+export function deriveManagerKeys(master: Uint8Array, chip: string, issuance: Uint8Array, version = KEY_VERSION): ManagerKeys {
   if (master.length !== 32) {
     throw new Error('the master is 32 bytes');
   }
   if (!isChip(chip)) {
     throw new Error('not a chip id');
   }
+  if (issuance.length !== 32) throw new Error('issuance randomness must be 32 bytes');
   const encoder = new TextEncoder();
   const salt = encoder.encode(`fedimintcard/card-manager/v${version}`);
-  const key = (label: string) => toHex(hkdf(sha256, master, salt, encoder.encode(`${label}${chip}`), 16));
+  const key = (label: string) => toHex(hkdf(sha256, master, salt, encoder.encode(`${label}:${chip}:${toHex(issuance)}`), 16));
   return {
     chip,
     key_version: version,
@@ -120,6 +117,17 @@ function escrowed(sql: Sql, chip: string): EscrowRow | null {
   };
 }
 
+export function checkChipOwner(sql: Sql, chip: string, operatorId: number): void {
+  const foreignCard = sql.exec(
+    `SELECT 1 FROM cards c LEFT JOIN batches b ON b.batch_id = c.batch_id
+     WHERE c.chip = ? AND c.reset_at IS NULL AND c.replaced_by IS NULL AND b.operator_id IS NOT ? LIMIT 1`,
+    chip, operatorId,
+  ).toArray().length > 0;
+  if (foreignCard || sql.exec('SELECT 1 FROM manager_keys WHERE chip = ? AND operator_id != ?', chip, operatorId).toArray().length) {
+    throw new Conflict('this chip has an unresolved ownership conflict');
+  }
+}
+
 /**
  * `POST /registry/manager-keys`. Derive and escrow in one transaction, or
  * answer what is escrowed. `short_id`, when the phone knows it (a reset reads
@@ -148,17 +156,23 @@ export function issueManagerKeys(
     throw new BadRequest('short_id must be 8 lower-case hex characters');
   }
   const sql = storage.sql;
-  if (shortId !== undefined && ownerOf(shortId) !== operatorId) {
-    throw new NotFound(`no card ${shortId}`);
-  }
-  // Outside the transaction: pure, and the same bytes whoever wins.
-  const derived = deriveManagerKeys(master, chip);
   return storage.transactionSync(() => {
+    if (shortId !== undefined && ownerOf(shortId) !== operatorId) {
+      throw new NotFound(`no card ${shortId}`);
+    }
     const existing = escrowed(sql, chip);
     if (existing && existing.operator_id !== operatorId) {
       throw new Conflict('this card’s manager keys belong to another operator');
     }
+    checkChipOwner(sql, chip, operatorId);
+    if (shortId !== undefined) {
+      const row = sql.exec('SELECT chip, reset_at, replaced_by FROM cards WHERE short_id = ?', shortId).one();
+      if ((row.chip !== null && row.chip !== chip) || row.reset_at !== null || row.replaced_by !== null) {
+        throw new Conflict('the supplied card cannot be linked to this chip');
+      }
+    }
     if (!existing) {
+      const derived = deriveManagerKeys(master, chip, crypto.getRandomValues(new Uint8Array(32)));
       sql.exec(
         `INSERT INTO manager_keys (chip, operator_id, key_version, enc, mac, dek, issued_at, short_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

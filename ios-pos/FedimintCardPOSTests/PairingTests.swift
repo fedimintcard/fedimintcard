@@ -56,11 +56,11 @@ final class PairingTests: XCTestCase {
 final class UnpairWarningTests: XCTestCase {
     func testOnlyAnotherTillWithPaymentsOnThePhoneAsksFirst() {
         let a = "http://10.0.0.2:9877", b = "http://10.0.0.9:9877"
-        XCTAssertTrue(strandsPayments(onPhone: 1, pairedURL: a, kitTillURL: a, newURL: b))
-        XCTAssertFalse(strandsPayments(onPhone: 1, pairedURL: a, kitTillURL: a, newURL: a), "the same till again")
-        XCTAssertFalse(strandsPayments(onPhone: 0, pairedURL: a, kitTillURL: a, newURL: b), "nothing on the phone")
-        XCTAssertTrue(strandsPayments(onPhone: 2, pairedURL: nil, kitTillURL: a, newURL: b), "a forgotten till's payments")
-        XCTAssertFalse(strandsPayments(onPhone: 2, pairedURL: nil, kitTillURL: a, newURL: a))
-        XCTAssertFalse(strandsPayments(onPhone: 2, pairedURL: nil, kitTillURL: nil, newURL: b))
+        XCTAssertTrue(strandsPayments(onPhone: 1, pairedID: a, kitPairingID: a, newID: b))
+        XCTAssertFalse(strandsPayments(onPhone: 1, pairedID: a, kitPairingID: a, newID: a), "the same till again")
+        XCTAssertFalse(strandsPayments(onPhone: 0, pairedID: a, kitPairingID: a, newID: b), "nothing on the phone")
+        XCTAssertTrue(strandsPayments(onPhone: 2, pairedID: nil, kitPairingID: a, newID: b), "a forgotten till's payments")
+        XCTAssertFalse(strandsPayments(onPhone: 2, pairedID: nil, kitPairingID: a, newID: a))
+        XCTAssertFalse(strandsPayments(onPhone: 2, pairedID: nil, kitPairingID: nil, newID: b))
     }
 }

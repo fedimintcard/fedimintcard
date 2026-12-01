@@ -76,15 +76,24 @@ impl Registry {
         let password = std::env::var("OPS_TEST_PASSWORD").unwrap_or_else(|_| "local o4 password".into());
         let http = reqwest::Client::new();
         let url = url.trim_end_matches('/').to_owned();
-        let session: Value = http
-            .post(format!("{url}/auth/operator/session"))
-            .json(&json!({"name": name, "password": password}))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        // All fixtures in this process use the same isolated registry. Reuse its operator
+        // session so exercising both new and legacy routes does not exhaust the login limit.
+        static LOGIN: tokio::sync::OnceCell<(String, String, String)> = tokio::sync::OnceCell::const_new();
+        let (issuer, account, token) = LOGIN
+            .get_or_try_init(|| async {
+                let session: Value = http
+                    .post(format!("{url}/auth/operator/session"))
+                    .json(&json!({"name": name, "password": password}))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok::<_, anyhow::Error>((url.clone(), name.clone(), session["token"].as_str().expect("an operator token").to_owned()))
+            })
             .await?;
-        let operator = session["token"].as_str().expect("an operator token").to_owned();
+        anyhow::ensure!(issuer == &url && account == &name, "fixture operator or registry changed mid-suite");
+        let operator = token.clone();
         let mut r = Self { url, http, operator, batch_id: 0 };
         let b = r
             .op_post(
@@ -104,9 +113,51 @@ impl Registry {
         Ok(v)
     }
 
+    /// Read the synthetic guardians' own consensus client config in an independent client.
+    /// The operator must pin these keys before receiving any report from a newly paired till.
+    async fn approve_guardian_config(&self, fed: &FederationTest) -> anyhow::Result<()> {
+        use fedimint_core::encoding::Encodable as _;
+        use std::collections::BTreeMap;
+        let independent = fed.new_client().await;
+        let cfg = independent.config().await;
+        anyhow::ensure!(cfg.global.calculate_federation_id() == fed.id());
+        let (version, tiers): (_, BTreeMap<String, String>) = if let Ok((_, mint)) =
+            cfg.get_first_module_by_kind::<fedimint_mint_common::config::MintClientConfig>(fedimint_mint_common::KIND)
+        {
+            ("v1", mint.tbs_pks.iter().map(|(a, k)| (a.msats.to_string(), k.consensus_encode_to_hex())).collect())
+        } else {
+            let (_, mint) =
+                cfg.get_first_module_by_kind::<fedimint_mintv2_common::config::MintClientConfig>(fedimint_mintv2_common::KIND)?;
+            ("v2", mint.tbs_agg_pks.iter().map(|(d, k)| (d.amount().msats.to_string(), k.consensus_encode_to_hex())).collect())
+        };
+        anyhow::ensure!(!tiers.is_empty());
+        let approval = self
+            .op_post("/registry/federation-keys", json!({"federation_id": fed_id(fed), "mint_version": version, "tbs_pks": tiers}))
+            .await?;
+        anyhow::ensure!(approval["ok"] == true, "operator mint approval was not acknowledged");
+        Ok(())
+    }
+
+    async fn enroll_reader(&self, name: &str) -> anyhow::Result<Value> {
+        let t = self.op_post("/tills", json!({"name": name})).await?;
+        let id = t["till_id"].as_u64().ok_or_else(|| anyhow::anyhow!("missing till id"))?;
+        let result = self
+            .http
+            .put(format!("{}/tills/{id}/slot-key-access", self.url))
+            .bearer_auth(&self.operator)
+            .json(&json!({"enabled":true}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        anyhow::ensure!(result["enabled"] == true);
+        Ok(t)
+    }
+
     /// A till token and the till's `Ops`, with its own data directory.
     async fn till(&self, name: &str, dir: &std::path::Path) -> anyhow::Result<Ops> {
-        let t = self.op_post("/tills", json!({"name": name})).await?;
+        let t = self.enroll_reader(name).await?;
         let cfg = OpsConfig { url: self.url.clone(), token: t["token"].as_str().expect("a till token").to_owned() };
         Ops::new(&cfg, dir)
     }
@@ -132,13 +183,14 @@ impl Registry {
         assert!(card.borrow().version().sign_once(), "a till takes 4.0 cards only");
         let keys: Vec<XOnlyPublicKey> = (0..keyed).map(|s| card.borrow_mut().gen_key(s)).collect::<anyhow::Result<_>>()?;
         let short_id = short_id_of(&keys[0]);
+        let holder = card.borrow().version() == fedimint_card_host_card::AppletVersion::V4_1;
         let mut row = json!({
             "short_id": short_id,
             "batch_id": self.batch_id,
             "installed_at": 1_762_000_000_000u64,
             "load_sha256": "a".repeat(64),
-            "pin_set": true,
-            "pin_policy": "batch",
+            "pin_set": !holder,
+            "pin_policy": if holder { "holder" } else { "batch" },
             "notes_issued": 0,
             "slot_pubkeys": keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
         });
@@ -155,8 +207,10 @@ impl Registry {
         let mut c = card.borrow_mut();
         c.set_cert(&hex::decode(cert["cert"].as_str().expect("a certificate"))?)?;
         c.set_registry_key(key.as_slice().try_into()?)?;
-        softkit::ready_for_pin(&mut *c)?;
-        softkit::open_test_session_under(&mut *c, &key)?;
+        if !holder {
+            softkit::ready_for_pin(&mut *c)?;
+            softkit::open_test_session_under(&mut *c, &key)?;
+        }
         Ok(short_id)
     }
 
@@ -177,9 +231,18 @@ fn open_txs(state: &Value) -> Vec<Value> {
 // ------------------------------------------------------------------ the federation and tills
 
 /// The physical card, handed to whichever till it is tapped on.
-struct Shared(Rc<RefCell<SoftCard>>);
+struct Shared(Rc<RefCell<SoftCard>>, Option<(u8, u8, bool)>);
+
+impl Shared {
+    fn new(card: Rc<RefCell<SoftCard>>) -> Self {
+        Self(card, None)
+    }
+}
 
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(slot)
     }
@@ -193,6 +256,14 @@ impl Card for Shared {
         self.0.borrow_mut().sign(slot, msg32)
     }
     fn apdu(&mut self, apdu: &[u8]) -> anyhow::Result<Vec<u8>> {
+        if let Some((ins, p1, after)) = self.1
+            && apdu.get(1..3) == Some(&[ins, p1])
+        {
+            if after {
+                self.0.borrow_mut().apdu(apdu)?;
+            }
+            anyhow::bail!("test card left the NFC field");
+        }
         self.0.borrow_mut().apdu(apdu)
     }
 }
@@ -231,6 +302,7 @@ struct Till {
 
 impl Till {
     async fn new(fed: &FederationTest, reg: &Registry, name: &str, funds: Amount) -> anyhow::Result<Self> {
+        reg.approve_guardian_config(fed).await?;
         let client = fed.new_client().await;
         if funds.msats > 0 {
             fund(&client, funds).await?;
@@ -239,6 +311,9 @@ impl Till {
         let dir = tempfile::tempdir()?;
         let store = StateStore::open(dir.path().join("card_state.json"))?;
         let ops = reg.till(name, dir.path()).await?;
+        // The simulated till has completed pairing before its first customer taps.
+        let cert_key = ops.client.cert_key(Duration::from_secs(15)).await?.expect("fixture registry signs cards");
+        fedimint_card_sidecar::claim::write_cert_key(dir.path(), &cert_key)?;
         // What `serve` does at startup: the federation's name and mint keys, which ops checks
         // every note against.
         report_federation(&ops.client, &FederationReport::of(&wallet).await).await;
@@ -248,7 +323,7 @@ impl Till {
     }
 
     fn tap(&mut self, card: &Rc<RefCell<SoftCard>>) {
-        self.cw.card = Box::new(Shared(card.clone()));
+        self.cw.card = Box::new(Shared::new(card.clone()));
     }
 
     /// Load `amounts` onto the card from this till's wallet, recorded in ops.
@@ -286,6 +361,14 @@ async fn a_charge_runs_through_ops_end_to_end() -> anyhow::Result<()> {
     let mut till = Till::new(&fed, &reg, "o3 front desk", Amount::from_sats(10_000)).await?;
     let card = Rc::new(RefCell::new(SoftCard::v4()));
     let short_id = reg.provision(&card).await?;
+
+    till.tap(&card);
+    let empty = card_balance_job(&mut till.cw, Some(&till.ops), &till.sales).await;
+    assert_eq!(empty.body["holder_pin_required"], false);
+    assert_eq!(empty.body["live_msat"], 0);
+    let first = serde_json::from_value(json!({"short_id":short_id,"new_pin":"7123"}))?;
+    let unchanged = fedimint_card_sidecar::till::holder_pin::run(&mut till.cw, Some(&till.ops), first).await?;
+    assert_eq!(unchanged.body["error"], "card_not_new");
 
     till.load(&card, &[1 << 16, 1 << 14]).await?;
     let s = reg.state(&short_id).await?;
@@ -326,6 +409,16 @@ async fn a_charge_runs_through_ops_end_to_end() -> anyhow::Result<()> {
     let b = card_balance_job(&mut till.cw, Some(&till.ops), &till.sales).await;
     assert_eq!(b.status, 200, "{:?}", b.body);
     assert_eq!(b.body["live_msat"].as_u64(), Some(left));
+
+    // A holder can rotate a legacy batch PIN on a funded card. The same notes stay spendable.
+    till.tap(&card);
+    let change = serde_json::from_value(json!({"short_id":short_id,"old_pin":"1234","new_pin":"7123"}))?;
+    let changed = fedimint_card_sidecar::till::holder_pin::run(&mut till.cw, Some(&till.ops), change).await?;
+    assert_eq!(changed.body["pin_set"], true);
+    assert_eq!(live_msat(&reg.state(&short_id).await?), left);
+    let (status, body) = till.charge(&card, 1_024, "o3-after-pin-change", "7123").await;
+    assert_eq!(status, 200, "{body}");
+
     Ok(())
 }
 
@@ -333,6 +426,24 @@ async fn a_charge_runs_through_ops_end_to_end() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_charge_killed_between_sign_and_outcome_is_finished_by_a_second_till() -> anyhow::Result<()> {
+    use fedimint_core::encoding::Decodable;
+
+    // Wait for the load's wallet change and each reissue before measuring nominal Bitcoin balances.
+    async fn settled_position(wallet: &Wallet) -> anyhow::Result<(u64, Vec<OperationId>)> {
+        let ops = wallet.client.operation_log().paginate_operations_rev(16, None).await;
+        assert!(ops.len() < 16, "the fixture's complete operation history must fit on one page");
+        let ids: Vec<_> = ops.into_iter().map(|(key, _)| key.operation_id).collect();
+        tokio::time::timeout(Duration::from_secs(45), async {
+            for id in &ids {
+                while wallet.client.has_active_states(*id).await {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        })
+        .await?;
+        Ok((wallet.balance_msat().await?, ids))
+    }
+
     let fed = federation().await?;
     let Some(reg) = Registry::connect(&fed_id(&fed)).await? else { return Ok(()) };
     let mut first = Till::new(&fed, &reg, "o3 first", Amount::from_sats(10_000)).await?;
@@ -340,6 +451,9 @@ async fn a_charge_killed_between_sign_and_outcome_is_finished_by_a_second_till()
     let card = Rc::new(RefCell::new(SoftCard::v4()));
     let short_id = reg.provision(&card).await?;
     first.load(&card, &[1 << 16, 1 << 14]).await?;
+    let original_card_msat = live_msat(&reg.state(&short_id).await?);
+    let before_first = settled_position(&first.cw.wallet).await?;
+    let before_second = settled_position(&second.cw.wallet).await?;
 
     // The first till dies after the card signed and ops has the signed bytes, before it sends.
     first.cw.crash_point = Some(CrashPoint::BeforeSubmit);
@@ -354,23 +468,100 @@ async fn a_charge_killed_between_sign_and_outcome_is_finished_by_a_second_till()
 
     // The holder walks to another till. It resubmits the signed bytes (never re-signs), records
     // the federation's answer, and then makes its own sale.
-    let (status, body) = second.charge(&card, 10_000, "o3-b-second", "1234").await;
+    let (status, body) = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let result = second.charge(&card, 10_000, "o3-b-second", "1234").await;
+            if result.0 != 503 || result.1["error"] != "recovering" {
+                break result;
+            }
+            // The till reported a still-undecided transaction. Follow its balance recovery
+            // instruction and repeat the same customer reference after consensus advances.
+            second.tap(&card);
+            card_balance_job(&mut second.cw, Some(&second.ops), &second.sales).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await?;
     assert_eq!(status, 200, "{body}");
     let s = reg.state(&short_id).await?;
     assert!(open_txs(&s).is_empty(), "both charges are resolved in ops: {s}");
     assert_eq!(second.sale_refs(), vec!["o3-b-second".to_string()], "another till's charge is not its sale");
     assert_ne!(body["txid"].as_str(), Some(crashed.as_str()));
 
-    // The first till, back up, collects its own output from the charge it made and records it.
+    // The first till collects its output, then stops before completing the receipt.
     first.tap(&card);
+    first.cw.crash_point = Some(CrashPoint::AfterCollection);
+    card_balance_job(&mut first.cw, Some(&first.ops), &first.sales).await;
+    let interrupted = StateStore::open(first.ops.card_path(&short_id))?.state;
+    assert!(interrupted.host_pending.iter().all(|h| h.group != crashed));
+    let saved = interrupted.pending_txs.iter().find(|p| p.txid == crashed).expect("durable sale awaiting its receipt");
+    assert!(saved.accepted);
+    assert_eq!(saved.client_ref.as_deref(), Some("o3-b-first"));
+    let received = saved.received_msat.expect("the acknowledged gross receipt is saved before the merchant secrets are removed");
+    assert_eq!(Some(received), saved.price_msat.checked_add(saved.overpay_msat));
+    let credited_first = settled_position(&first.cw.wallet).await?;
+    assert!(credited_first.0 > before_first.0, "the original wallet already received its output");
+
+    // Reopen the till's files over the same fixture wallet and complete the saved receipt.
+    let wallet = Wallet::from_client(first.cw.wallet.client.clone()).await?;
+    first.cw = CardWallet::new(wallet, StateStore::open(first.dir.path().join("card_state.json"))?, Box::new(Shared::new(card.clone())));
+    first.sales = Arc::new(Mutex::new(SalesStore::open(first.dir.path().join("sales.json"))?));
     let b = card_balance_job(&mut first.cw, Some(&first.ops), &first.sales).await;
     assert_eq!(b.status, 200, "{:?}", b.body);
     let sales = first.sales.lock().unwrap().file.sales.clone();
     let sale = sales.iter().find(|s| s.client_ref.as_deref() == Some("o3-b-first")).expect("the first till's sale");
+    assert_eq!(sales.len(), 1);
     assert_eq!(sale.txid, crashed);
-    assert!(sale.received_msat > 0 && !sale.collection_pending, "{sale:?}");
+    assert_eq!(sale.received_msat, received, "the reopened receipt keeps the acknowledged wallet amount");
+    let other_sales = second.sales.lock().unwrap().file.sales.clone();
+    assert_eq!(other_sales.len(), 1);
+    let other_sale = &other_sales[0];
+    let mut card_debit = 0;
+    let after_first = settled_position(&first.cw.wallet).await?;
+    assert_eq!(after_first, credited_first, "finishing the saved receipt did not reissue or credit again");
+    let after_second = settled_position(&second.cw.wallet).await?;
+    for (wallet, sale, before, after) in
+        [(&first.cw.wallet, sale, &before_first, &after_first), (&second.cw.wallet, other_sale, &before_second, &after_second)]
+    {
+        assert!(!sale.collection_pending);
+        assert_eq!(sale.received_msat, sale.price_msat + sale.overpaid_msat);
+        let inputs: u64 = sale.inputs.iter().map(|n| n.msat).sum();
+        let change: u64 = sale.change.iter().map(|n| n.msat).sum();
+        assert_eq!(inputs, change + sale.received_msat + sale.fees_msat, "the card transaction must balance");
+        card_debit += inputs - change;
+        let new_ops: Vec<_> = after.1.iter().filter(|id| !before.1.contains(id)).copied().collect();
+        assert_eq!(new_ops.len(), 1, "this till must reissue its own sale exactly once");
+        let fee = wallet.client.get_operation_fees(new_ops[0]).await?.expect("accepted reissue fees").get_bitcoin();
+        assert_eq!(before.0 + sale.received_msat, after.0 + fee.msats, "merchant credit net of the actual reissue fee");
+        eprintln!(
+            "fixture wallet msat: before={}, after={}, receipt_face={}, reissue_fee={}, card_fee={}, card_change={change}",
+            before.0, after.0, sale.received_msat, fee.msats, sale.fees_msat,
+        );
+    }
+    let remaining = original_card_msat - card_debit;
+    assert_eq!(live_msat(&s), remaining);
+    assert_eq!(b.body["live_msat"].as_u64(), Some(remaining));
+    for note in s["notes"].as_array().unwrap().iter().filter(|n| n["status"] == "live") {
+        let denomination = Amount::from_msats(note["amount_msat"].as_u64().unwrap());
+        let nonce = fedimint_mint_common::Nonce(note["nonce"].as_str().unwrap().parse()?);
+        let sig = tbs::Signature::consensus_decode_hex(note["signature"].as_str().unwrap(), &Default::default())?;
+        let key = first.cw.wallet.mint_cfg.tbs_pks.get(denomination).expect("supported denomination");
+        assert!(first.cw.wallet.mint_version.verify(nonce, sig, *key));
+        assert!(!first.cw.is_spent(nonce).await?);
+    }
+    first.tap(&card);
+    let again = card_balance_job(&mut first.cw, Some(&first.ops), &first.sales).await;
+    assert_eq!(again.status, 200, "{:?}", again.body);
+    assert_eq!(first.sale_refs(), ["o3-b-first"], "collection is idempotent across later taps");
+    assert_eq!(again.body["live_msat"].as_u64(), Some(remaining));
+    assert_eq!(settled_position(&first.cw.wallet).await?, after_first);
+    assert_eq!(settled_position(&second.cw.wallet).await?, after_second);
+    assert_eq!(live_msat(&reg.state(&short_id).await?), remaining);
     let local = StateStore::open(first.ops.card_path(&short_id))?.state;
     assert!(local.pending_txs.is_empty() && local.host_pending.is_empty() && local.ops_outbox.is_empty(), "{local:?}");
+    eprintln!(
+        "fixture recovery: card_before_msat={original_card_msat}, card_after_msat={remaining}, pending=0, receipts=2 (one per merchant)"
+    );
     Ok(())
 }
 
@@ -497,7 +688,7 @@ async fn a_card_loaded_from_the_holders_wallet_is_charged_at_a_till() -> anyhow:
     let short_id = reg.provision(&card).await?;
     let before = holder.wallet.balance_msat().await?;
 
-    let r = holder.loader(&reg)?.load(&mut Shared(card.clone()), &[(1 << 16) + (1 << 14)]).await?;
+    let r = holder.loader(&reg)?.load(&mut Shared::new(card.clone()), &[(1 << 16) + (1 << 14)]).await?;
     assert_eq!(r.short_id, short_id);
     assert_eq!(r.notes.iter().map(|(_, a)| a).sum::<u64>(), (1 << 16) + (1 << 14));
     assert!(holder.loader(&reg)?.pending()?.is_empty(), "the journal is empty once ops has the outcome");
@@ -515,7 +706,7 @@ async fn a_card_loaded_from_the_holders_wallet_is_charged_at_a_till() -> anyhow:
 
     // A second load goes into the slots still free; the till's change notes are not touched.
     let held = live_msat(&s);
-    holder.loader(&reg)?.load(&mut Shared(card.clone()), &[1 << 15]).await?;
+    holder.loader(&reg)?.load(&mut Shared::new(card.clone()), &[1 << 15]).await?;
     assert_eq!(live_msat(&reg.state(&short_id).await?), held + (1 << 15));
     Ok(())
 }
@@ -532,7 +723,7 @@ async fn a_load_with_forged_signatures_is_refused_and_the_real_ones_finish_it() 
     // The wallet submits, then dies before ops has the outcome.
     let mut loader = holder.loader(&reg)?;
     loader.crash = Some(LoadCrash::AfterCommit);
-    let err = loader.load(&mut Shared(card.clone()), &[(1 << 16) + (1 << 14)]).await.expect_err("the load stops after commit");
+    let err = loader.load(&mut Shared::new(card.clone()), &[(1 << 16) + (1 << 14)]).await.expect_err("the load stops after commit");
     assert!(format!("{err:#}").contains("simulated crash after commit"), "{err:#}");
     let pending = loader.pending()?;
     assert_eq!(pending.len(), 1);
@@ -588,14 +779,14 @@ async fn a_load_that_never_left_the_wallet_frees_its_slots_on_the_next_run() -> 
 
     let mut loader = holder.loader(&reg)?;
     loader.crash = Some(LoadCrash::BeforeCommit);
-    let err = loader.load(&mut Shared(card.clone()), &[1 << 16]).await.expect_err("the load stops before commit");
+    let err = loader.load(&mut Shared::new(card.clone()), &[1 << 16]).await.expect_err("the load stops before commit");
     assert!(format!("{err:#}").contains("simulated crash before commit"), "{err:#}");
     assert_eq!(holder.wallet.balance_msat().await?, before, "nothing left the wallet");
     let free = |s: &Value| s["notes"].as_array().unwrap().is_empty();
     assert!(!free(&reg.state(&short_id).await?), "ops holds the load pending");
 
     // The next run tells ops it was never sent, then loads.
-    let r = holder.loader(&reg)?.load(&mut Shared(card.clone()), &[1 << 16]).await?;
+    let r = holder.loader(&reg)?.load(&mut Shared::new(card.clone()), &[1 << 16]).await?;
     assert_eq!(r.resumed, 1);
     let s = reg.state(&short_id).await?;
     assert_eq!(live_msat(&s), 1 << 16, "{s}");
@@ -634,7 +825,7 @@ async fn a_split_keyed_card_is_keyed_by_the_till_at_the_taps_that_need_slots() -
     // A holder fills the eight keyed slots (0-7: slot 0 takes a note like any other); their own
     // loader keys nothing.
     let eight = (1u64 << 20) - (1 << 12);
-    let r = holder.loader(&reg)?.load(&mut Shared(card.clone()), &[eight]).await?;
+    let r = holder.loader(&reg)?.load(&mut Shared::new(card.clone()), &[eight]).await?;
     assert_eq!(r.notes.len(), 8);
     assert_eq!(unkeyed(&reg.state(&short_id).await?).len(), 24);
 
@@ -673,7 +864,7 @@ async fn a_split_keyed_card_is_keyed_by_the_till_at_the_taps_that_need_slots() -
     let free = reg.http.get(format!("{}/cards/{short_id}/slots", reg.url)).send().await?.json::<Value>().await?;
     let free_n = free["free"].as_array().unwrap().len();
     let load = holder.loader(&reg)?.with_keyer(till.ops.client.clone());
-    let r = load.load(&mut Shared(card.clone()), &[(1 << 24) - (1 << 12)]).await?;
+    let r = load.load(&mut Shared::new(card.clone()), &[(1 << 24) - (1 << 12)]).await?;
     assert_eq!(r.notes.len(), 12);
     let s = reg.state(&short_id).await?;
     let available = free["unkeyed_slots"].as_array().unwrap().len();
@@ -697,3 +888,72 @@ async fn a_split_keyed_card_is_keyed_by_the_till_at_the_taps_that_need_slots() -
 
 #[path = "ops_till/quoted_payments.rs"]
 mod quoted_payments;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holder_claim_change_load_and_charge() -> anyhow::Result<()> {
+    use fedimint_card_sidecar::till::holder_pin;
+    let fed = federation().await?;
+    let fed_id = fed_id(&fed);
+    let Some(mut reg) = Registry::connect(&fed_id).await? else { return Ok(()) };
+    let batch = reg
+        .op_post("/registry/batches", json!({"federation_id":fed_id,"count":2,"pin_policy":"holder","load_sha256":"a".repeat(64)}))
+        .await?;
+    reg.batch_id = batch["batch"]["batch_id"].as_u64().unwrap();
+    let mut till = Till::new(&fed, &reg, "holder PIN", Amount::from_sats(10_000)).await?;
+    let card = Rc::new(RefCell::new(SoftCard::v4_1()));
+    let id = reg.provision(&card).await?;
+    till.tap(&card);
+    let balance = card_balance_job(&mut till.cw, Some(&till.ops), &till.sales).await;
+    assert_eq!(balance.body["holder_pin_required"], true, "{balance:?}");
+    assert_eq!(balance.body["live_msat"], 0);
+    assert!(till.load(&card, &[1000]).await.is_err());
+    let first = || serde_json::from_value(json!({"short_id":id,"new_pin":"5123"})).unwrap();
+    till.cw.headers = None;
+    let absent = holder_pin::run(&mut till.cw, Some(&till.ops), first()).await?;
+    assert_eq!(absent.body["error"], "header_required");
+    assert!(!card.borrow_mut().get_state()?.pin_set);
+    std::fs::write(till.dir.path().join(fedimint_card_sidecar::clock::HEADER_FILE), json!({"header":softkit::H900000}).to_string())?;
+    let h = fedimint_card_sidecar::clock::Headers::new(None, till.dir.path());
+    till.cw.headers = Some(h.clone());
+    till.tap(&card);
+    // Power down, lose the response and present the same physical card again at each boundary.
+    // SET_PIN may already have committed when the transport reports failure.
+    for (ins, p1, after) in [(0x45, 0, false), (0x41, 1, false), (0x41, 1, true), (0x45, 1, false)] {
+        card.borrow_mut().select_applet()?;
+        till.cw.card = Box::new(Shared(card.clone(), Some((ins, p1, after))));
+        let err = holder_pin::run(&mut till.cw, Some(&till.ops), first()).await.expect_err("the tap was interrupted");
+        assert!(format!("{err:#}").contains("left the NFC field"), "interruption at {ins:02x}/{p1} after={after}: {err:#}");
+        let slots: Value = reg.http.get(format!("{}/cards/{id}/slots", reg.url)).send().await?.json().await?;
+        assert_eq!(slots["holder_pin_required"], true);
+        assert!(slots["free"].as_array().unwrap().is_empty());
+        assert_eq!(live_msat(&reg.state(&id).await?), 0);
+    }
+    card.borrow_mut().select_applet()?;
+    till.tap(&card);
+    // SET_PIN was already committed on the interrupted tap; recovering that claim needs no new anchor.
+    till.cw.headers = None;
+    let activated = holder_pin::run(&mut till.cw, Some(&till.ops), first()).await?;
+    assert_eq!(activated.body["pin_set"], true, "{activated:?}");
+    till.cw.headers = Some(h);
+    let again = holder_pin::run(&mut till.cw, Some(&till.ops), first()).await?;
+    assert_eq!(again.body["error"], "card_not_new");
+    let change = serde_json::from_value(json!({"short_id":id,"new_pin":"7238","old_pin":"5123"}))?;
+    let changed = holder_pin::run(&mut till.cw, Some(&till.ops), change).await?;
+    assert_eq!(changed.body["pin_set"], true);
+    till.cw.pin = Some(b"7238".to_vec());
+    till.load(&card, &[8192000, 1024000]).await?;
+    let (status, result) = till.charge(&card, 1_024_000, "holder-pin-e2e", "7238").await;
+    assert_eq!(status, 200, "{result}");
+    assert!(open_txs(&reg.state(&id).await?).is_empty());
+    let claimed = Rc::new(RefCell::new(SoftCard::v4_1()));
+    let other = reg.provision(&claimed).await?;
+    till.tap(&claimed);
+    let registry_key = till.ops.client.cert_key(Duration::from_secs(10)).await?.unwrap();
+    let trust = fedimint_card_host_card::trust_card(till.cw.card.as_mut(), &hex::decode(registry_key)?)?;
+    softkit::ready_for_pin(till.cw.card.as_mut())?;
+    fedimint_card_host_card::set_pin_sealed(till.cw.card.as_mut(), &trust, b"6527")?;
+    let req = serde_json::from_value(json!({"short_id":other,"new_pin":"5123"}))?;
+    assert_eq!(holder_pin::run(&mut till.cw, Some(&till.ops), req).await?.body["error"], "card_not_new");
+    assert_eq!(claimed.borrow_mut().get_state()?.wrong_tries, 0);
+    Ok(())
+}

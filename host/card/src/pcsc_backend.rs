@@ -26,6 +26,10 @@ impl PcscTransport {
 }
 
 impl Transport for PcscTransport {
+    fn trusted_slot_keys(&self) -> bool {
+        true
+    }
+
     fn transmit(&mut self, apdu: &[u8]) -> Result<Vec<u8>> {
         let mut buf = [0u8; pcsc::MAX_BUFFER_SIZE];
         Ok(self.card.transmit(apdu, &mut buf)?.to_vec())

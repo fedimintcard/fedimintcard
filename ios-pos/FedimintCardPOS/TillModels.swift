@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 struct TillStatus: Equatable {
     let federationId: String
@@ -33,6 +34,40 @@ struct CardBalance: Equatable {
     /// When the last of them may be released, by the registry's clock (`stranded_until_ms`); nil
     /// when there is no date to wait for, or the till does not say.
     var strandedUntilMs: Int64? = nil
+    var holderPIN: HolderPINBinding? = nil
+}
+
+struct HolderPINBinding: Equatable {
+    let shortID: String
+    let first: Bool
+    let wallet: String?
+    let till: String
+}
+
+enum HolderPINReply: Equatable {
+    case confirmed
+    case declined(String)
+    case uncertain
+}
+
+private func lowerHex(_ s: String, length: Int) -> Bool {
+    s.utf8.count == length && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+}
+
+extension HolderPINBinding {
+    static func parse(_ fields: [String: Any], shortID: String?, wallet: String?, till: String) throws -> Self? {
+        if let wallet, !lowerHex(wallet, length: 64) { throw TillError.badResponse("Malformed wallet identifier") }
+        guard fields["card_version"] != nil || fields["holder_pin_required"] != nil else { return nil }
+        guard let version = fields["card_version"] as? String,
+              let required = fields["holder_pin_required"] as? NSNumber, CFGetTypeID(required) == CFBooleanGetTypeID(),
+              let shortID, lowerHex(shortID, length: 8) else { throw TillError.badResponse("Invalid PIN capability") }
+        guard version == "4.1" || version == "4.0" else {
+            if required.boolValue { throw TillError.badResponse("Unsupported holder PIN version") }
+            return nil
+        }
+        guard version == "4.1" || !required.boolValue else { throw TillError.badResponse("Invalid PIN capability") }
+        return Self(shortID: shortID, first: required.boolValue, wallet: wallet, till: till)
+    }
 }
 
 struct ChargeReceipt: Equatable {
@@ -84,6 +119,7 @@ enum ChargeErrorCode: String, CaseIterable {
     case undecided
     case recovering
     case conflict
+    case holderPINRequired = "holder_pin_required"
     case pinRequired = "pin_required"
     case wrongPin = "wrong_pin"
     /// The card is serving its PIN wait; tap again to finish it (`wait_s`).

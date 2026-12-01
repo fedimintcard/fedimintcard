@@ -39,11 +39,18 @@ pub const TAG_KEY: &str = "fedimintcard_payout";
 pub const RECLAIM_KEY: &str = "fedimintcard_payout_reclaim";
 const LOG_PAGE: usize = 100;
 
+/// Result of an out-of-band spend. Both mint generations supply an operation ID.
+pub struct Export {
+    pub notes: String,
+    pub amount_msat: u64,
+    pub operation_id: String,
+}
+
 /// A payout's operation, found in the wallet's log by its tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tagged {
     /// The export's spend, with its notes.
-    Export { notes: String },
+    Export { notes: String, operation_id: String },
     /// The reclaim's reissue operation, hex.
     Reclaim { operation_id: String },
 }
@@ -94,7 +101,7 @@ pub trait Backend: Send + Sync {
     /// The federation fees an operation paid, from the wallet's record.
     fn operation_fees(&self, operation_id: String) -> BoxFuture<'_, Result<Option<u64>>>;
     /// Spend `amount_msat` as eCash tagged `tag`: the notes' text and their face value.
-    fn export(&self, amount_msat: u64, tag: String) -> BoxFuture<'_, Result<(String, u64)>>;
+    fn export(&self, amount_msat: u64, tag: String) -> BoxFuture<'_, Result<Export>>;
     /// The operations tagged with any of `tags` in the wallet's log.
     fn find_tagged(&self, tags: Vec<String>) -> BoxFuture<'_, Result<HashMap<String, Tagged>>>;
     /// Start reissuing `notes` into the wallet, tagged `tag`.
@@ -170,7 +177,7 @@ impl Backend for TillBackend {
         Box::pin(async move { self.wallet.operation_fees_msat(&operation_id).await })
     }
 
-    fn export(&self, amount_msat: u64, tag: String) -> BoxFuture<'_, Result<(String, u64)>> {
+    fn export(&self, amount_msat: u64, tag: String) -> BoxFuture<'_, Result<Export>> {
         Box::pin(async move { export_tagged(&self.wallet, amount_msat, &tag).await })
     }
 
@@ -201,7 +208,7 @@ fn parse_op(text: &str) -> Result<OperationId> {
 
 /// Spend exactly `amount_msat` as eCash of this federation (with its invite), the spend tagged
 /// `tag` in the wallet's operation log. The notes are never logged.
-pub async fn export_tagged(w: &Wallet, amount_msat: u64, tag: &str) -> Result<(String, u64)> {
+pub async fn export_tagged(w: &Wallet, amount_msat: u64, tag: &str) -> Result<Export> {
     let amount = Amount::from_msats(amount_msat);
     ensure!(
         amount_msat > 0 && w.mint_cfg.fee_consensus.checked_round_up(amount) == Some(amount),
@@ -209,14 +216,15 @@ pub async fn export_tagged(w: &Wallet, amount_msat: u64, tag: &str) -> Result<(S
         w.min_denom()
     );
     if w.mint_version == MintVersion::V2 {
-        let (_, notes) = w.mint_v2()?.send(amount, json!({ TAG_KEY: tag }), true).await?;
-        return Ok((encode_v2_ecash(&notes), notes.amount().msats));
+        let (operation, notes) = w.mint_v2()?.send(amount, json!({ TAG_KEY: tag }), true).await?;
+        return Ok(Export { notes: encode_v2_ecash(&notes), amount_msat: notes.amount().msats, operation_id: hex::encode(operation.0) });
     }
     let mint = w.mint()?;
     let notes = mint.send_oob_notes(amount, json!({ TAG_KEY: tag })).await?;
     // Spent either way: the caller records what the wallet handed out.
     let face = notes.total_amount().msats;
-    Ok((with_invite(w, notes).to_string(), face))
+    let operation = fedimint_mint_client::spendable_notes_to_operation_id(notes.notes());
+    Ok(Export { notes: with_invite(w, notes).to_string(), amount_msat: face, operation_id: hex::encode(operation.0) })
 }
 
 /// The wallet's operations tagged with any of `tags` (exports and reclaims), read from its
@@ -238,7 +246,9 @@ pub async fn find_tagged(w: &Wallet, tags: &[String]) -> Result<HashMap<String, 
                 // A Reissue makes change inside the wallet. Only Send debits the exported notes.
                 let meta = entry.try_meta::<V2Meta>()?;
                 let (custom, operation, tag_key) = match meta {
-                    V2Meta::Send { ecash, custom_meta } => (custom_meta, Tagged::Export { notes: ecash }, TAG_KEY),
+                    V2Meta::Send { ecash, custom_meta } => {
+                        (custom_meta, Tagged::Export { notes: ecash, operation_id: hex::encode(key.operation_id.0) }, TAG_KEY)
+                    }
                     V2Meta::Receive { custom_meta, .. } => {
                         (custom_meta, Tagged::Reclaim { operation_id: hex::encode(key.operation_id.0) }, RECLAIM_KEY)
                     }
@@ -259,7 +269,10 @@ pub async fn find_tagged(w: &Wallet, tags: &[String]) -> Result<HashMap<String, 
             let reclaim = meta.extra_meta.get(RECLAIM_KEY).and_then(Value::as_str).map(str::to_owned);
             match (export, reclaim, meta.variant) {
                 (Some(tag), _, MintOperationMetaVariant::SpendOOB { oob_notes, .. }) if tags.contains(&tag) => {
-                    found.insert(tag, Tagged::Export { notes: with_invite(w, oob_notes).to_string() });
+                    found.insert(
+                        tag,
+                        Tagged::Export { notes: with_invite(w, oob_notes).to_string(), operation_id: hex::encode(key.operation_id.0) },
+                    );
                 }
                 (_, Some(tag), MintOperationMetaVariant::Reissuance { .. }) if tags.contains(&tag) => {
                     found.insert(tag, Tagged::Reclaim { operation_id: hex::encode(key.operation_id.0) });

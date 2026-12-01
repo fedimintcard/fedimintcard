@@ -27,7 +27,7 @@ pub struct Grant {
     pub address: String,
     pub confirmed_at_ms: u64,
     // Only the hash reaches persistent storage. The QR carries the bearer secret.
-    token_hash: String,
+    pub(crate) token_hash: String,
 }
 
 pub fn callback(a: &LnAddress) -> Option<Url> {
@@ -150,7 +150,7 @@ pub async fn grant(State(admin): State<AdminState>, Json(req): Json<Enrollment>)
         .and_then(|s| crate::pos::check_till_url(s).ok())
         .filter(|s| s.starts_with("https://"))
         .ok_or_else(|| Reply::fail(400, "bad_pos_url", "Supply the secure POS address for this till."))?;
-    let token = crate::pos::read_token(admin.dir()).ok().flatten().ok_or_else(failure)?;
+    let token = crate::pos::read_token(admin.pairing_dir()).ok().flatten().ok_or_else(failure)?;
     issue(admin.dir(), &url, &token, req, &super::net::SafeFetch).await
 }
 
@@ -259,13 +259,19 @@ pub async fn pos_control(State(h): State<TillHandle>, headers: HeaderMap, Json(r
     let admin =
         h.sweep_admin.as_ref().ok_or_else(|| Reply::fail(501, "sweeps_unavailable", "This service does not run automatic sweeps."))?;
     let _guard = admin.payout_lock().lock().await;
-    dispatch(admin.dir(), &super::net::SafeFetch, &headers, req).await
+    dispatch(admin.dir(), admin.pairing_dir(), &super::net::SafeFetch, &headers, req).await
 }
 
-async fn dispatch(dir: &std::path::Path, fetch: &dyn Fetch, headers: &HeaderMap, req: Control) -> Result<Reply, Reply> {
+async fn dispatch(
+    dir: &std::path::Path,
+    pairing_dir: &std::path::Path,
+    fetch: &dyn Fetch,
+    headers: &HeaderMap,
+    req: Control,
+) -> Result<Reply, Reply> {
     // Require the POS bearer explicitly, even on installations exempting loopback for sales.
     let pos = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|s| s.strip_prefix("Bearer ")).ok_or_else(failure)?;
-    if !crate::pos::read_token(dir).ok().flatten().is_some_and(|t| crate::pos::token_eq(t.as_bytes(), pos.as_bytes())) {
+    if !crate::pos::read_token(pairing_dir).ok().flatten().is_some_and(|t| crate::pos::token_eq(t.as_bytes(), pos.as_bytes())) {
         return Err(failure());
     }
     let secret = headers.get("x-flash-sweep").and_then(|v| v.to_str().ok()).ok_or_else(failure)?;

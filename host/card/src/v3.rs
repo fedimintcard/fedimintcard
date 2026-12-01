@@ -20,6 +20,8 @@ pub const INS_SET_HEADER: u8 = 0x19;
 pub const INS_ATTEST_INIT: u8 = 0x30;
 pub const INS_SET_CERT: u8 = 0x31;
 pub const INS_GET_CERT: u8 = 0x32;
+pub const INS_GET_REGISTRY_KEY: u8 = 0x46;
+pub const INS_HOLDER_PIN_PROOF: u8 = 0x45;
 pub const INS_ATTEST: u8 = 0x33;
 pub const INS_SET_REGISTRY_KEY: u8 = 0x34;
 pub const INS_RELEASE: u8 = 0x35;
@@ -83,6 +85,7 @@ impl AppletVersion {
     pub const V2_0: Self = Self { major: 2, minor: 0 };
     pub const V2_1: Self = Self { major: 2, minor: 1 };
     pub const V3_0: Self = Self { major: 3, minor: 0 };
+    pub const V4_1: Self = Self { major: 4, minor: 1 };
     pub const V4_0: Self = Self { major: 4, minor: 0 };
 
     /// The only major this library speaks: 4. Anything else gets no PIN command.

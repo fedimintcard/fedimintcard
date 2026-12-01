@@ -403,12 +403,10 @@ final class OfflinePhone {
     private var disabledReason: String?
     private var kitAnswer: String?
     /// The till the kept kit came from.
-    private var kitTill: String?
+    private(set) var kitPairingID: String?
     private var kit: KitInfo?
     /// The till paired now (nil: none).
-    private var currentTill: String?
-    /// The till the kept kit came from: what the phone took with it is that till's.
-    var kitTillURL: String? { kitTill }
+    private var currentPairingID: String?
     private var kitRefreshWanted = false
     /// When the last kit fetch failed, until one succeeds.
     private var kitFailedAtMs: Int64?
@@ -476,7 +474,7 @@ final class OfflinePhone {
             disabledReason = nil
         }
         await loadKit()
-        if let cur = currentTill, let had = kitTill, had != cur { dropKit() }
+        if let cur = currentPairingID, let had = kitPairingID, had != cur { dropKit() }
         await refresh()
     }
 
@@ -486,27 +484,31 @@ final class OfflinePhone {
         guard let url = kitURL else { return }
         let data: Data? = await onQueue { try? Data(contentsOf: url) }
         guard let data, let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let till = o["till"] as? String, let answer = o["answer"] as? String,
+              let pairingID = o["pairing_id"] as? String, let answer = o["answer"] as? String,
               let fetched = (o["fetched_at_ms"] as? NSNumber)?.int64Value,
               let info = KitInfo.parse(Data(answer.utf8), fetchedAtMs: fetched), info.phoneId == phoneId else { return }
         kit = info
         kitAnswer = answer
-        kitTill = till
+        kitPairingID = pairingID
     }
 
     /// The till paired now (nil once it is forgotten). A kit from another till goes: its pool is
     /// that till's. A forgotten till's kit stays, for a held sale and for pairing it again.
     /// Payments waiting stay either way.
-    func tillChanged(to baseURL: String?) {
-        currentTill = baseURL
-        guard let baseURL, let had = kitTill, had != baseURL else { return }
+    func tillChanged(to pairing: TillPairing?) {
+        let next = pairing?.offlinePairingID
+        guard currentPairingID != next else { return }
+        currentPairingID = next
+        kitFailedAtMs = nil
+        syncRetryAt = 0
+        guard let next, let had = kitPairingID, had != next else { return }
         dropKit()
     }
 
     private func dropKit() {
         kit = nil
         kitAnswer = nil
-        kitTill = nil
+        kitPairingID = nil
         snapshot.kit = nil
         if let url = kitURL { queue.async { try? FileManager.default.removeItem(at: url) } }
     }
@@ -555,27 +557,28 @@ final class OfflinePhone {
     /// is `ok:true`, for this phone, of `federationId` (the till's status), and that till is still
     /// the one paired: anything else keeps the kit there was. Answers whether a new one is kept.
     @discardableResult
-    func refreshKit(client: TillClient, federationId: String, tillURL: String) async -> Bool {
-        guard core != nil, let url = kitURL, tillURL == currentTill else { return false }
+    func refreshKit(client: TillClient, federationId: String, pairing: TillPairing) async -> Bool {
+        let pairingID = pairing.offlinePairingID
+        guard core != nil, let url = kitURL, pairingID == currentPairingID else { return false }
         let fetched = await client.offlineKit(phoneId: phoneId)
         let now = clock()
         // The pairing may have changed while the till answered.
-        guard tillURL == currentTill else { return false }
+        guard pairingID == currentPairingID else { return false }
         guard case .ok(let data) = fetched, let text = String(data: data, encoding: .utf8), let info = KitInfo.parse(data, fetchedAtMs: now),
               info.phoneId == phoneId, info.federationId.lowercased() == federationId.lowercased() else {
             kitFailedAtMs = now
             return false
         }
-        let file: [String: Any] = ["till": tillURL, "fetched_at_ms": now, "answer": text]
+        let file: [String: Any] = ["pairing_id": pairingID, "fetched_at_ms": now, "answer": text]
         let saved: Bool = await onQueue {
             guard let bytes = try? JSONSerialization.data(withJSONObject: file) else { return false }
             return (try? bytes.write(to: url, options: [.atomic, .completeFileProtection])) != nil
         }
         guard saved else { kitFailedAtMs = now; return false }
-        guard tillURL == currentTill else { return false }
+        guard pairingID == currentPairingID else { return false }
         kit = info
         kitAnswer = text
-        kitTill = tillURL
+        kitPairingID = pairingID
         kitRefreshWanted = false
         kitFailedAtMs = nil
         snapshot.kit = info
@@ -595,11 +598,16 @@ final class OfflinePhone {
             pin?.wipe()
             return .declined(code: .offlineNotReady, detail: disabledReason ?? "offline is off on this phone", httpStatus: 0)
         }
+        let startedPairingID = currentPairingID
         if snapshot.localOnlyRefs.contains(clientRef), let renewKit,
            kit.map({ max(started, $0.issuedAtMs) >= $0.expiresAtMs }) ?? true {
             await renewKit()
         }
-        let kitJson = kitAnswer ?? ""
+        guard currentPairingID == startedPairingID, let kitJson = kitAnswer,
+              let owner = kitPairingID, owner == currentPairingID || (currentPairingID == nil && snapshot.localOnlyRefs.contains(clientRef)) else {
+            pin?.wipe()
+            return .declined(code: .offlineNotReady, detail: "Reach the paired till to get an offline kit.", httpStatus: 0)
+        }
         let pinText = pin.map { p in p.withBytes { String(decoding: $0, as: UTF8.self) } } ?? ""
         pin?.wipe()
         let tell: (Int) -> Void = onHolding ?? { _ in }
@@ -650,8 +658,9 @@ final class OfflinePhone {
     /// ends at another till paired meanwhile. Stops short at an HTTP failure, a round the till
     /// took none of, charges kept for their till or a store failure: `syncStopped` says why, and
     /// the syncs of the next minute return at once, draining and posting nothing. One at a time.
-    func sync(client: TillClient, tillURL: String) async -> SyncOutcome {
-        guard let core, !syncing, clock() >= syncRetryAt else { return SyncOutcome() }
+    func sync(client: TillClient, pairing: TillPairing) async -> SyncOutcome {
+        let pairingID = pairing.offlinePairingID
+        guard let core, pairingID == currentPairingID, !syncing, clock() >= syncRetryAt else { return SyncOutcome() }
         syncing = true
         defer { syncing = false }
         var out = SyncOutcome()
@@ -670,13 +679,14 @@ final class OfflinePhone {
             if d.txids == last { stopSync(Self.noneTaken(d.txids.count)); break }
             last = d.txids
             // Another till paired meanwhile: nothing goes to it.
-            guard tillURL == currentTill else { break }
+            guard pairingID == currentPairingID else { break }
             let answer: String
             switch await client.offlineChargesReply(d.body) {
             case .failure(let e): stopSync(Self.syncFailure(e)); break rounds
             case .success(let r) where r.status != 200: stopSync("the till refused the sync (HTTP \(r.status))"); break rounds
             case .success(let r): answer = String(decoding: r.body, as: UTF8.self)
             }
+            guard pairingID == currentPairingID else { break }
             let (forCore, kept) = Self.keepForTheirTill(answer)
             let report: CoreSyncReport
             switch await onQueue({ Result { try core.markSynced(answerJson: forCore) } }) {

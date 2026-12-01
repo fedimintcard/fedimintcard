@@ -124,7 +124,7 @@ function containsAid(payload: number[], aid: readonly number[]): boolean {
  * The applet's own answer to a selected card, at its version: `04 00` (applet 4.0) from
  * VERSION_MAJOR/VERSION_MINOR, which cardkit's fedimint plan checks on SELECT.
  */
-const APLET_VERSION = [0x04, 0x00];
+const APLET_VERSION = [0x04, 0x01];
 
 /**
  * A `Transceiver` wired to a fake card in `profile`. `speed` scales every delay

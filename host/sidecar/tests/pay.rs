@@ -217,6 +217,9 @@ impl PayLightning for FakeLn {
 /// A card shared with the test: counts signatures.
 struct Shared(Rc<RefCell<SoftCard>>, Rc<Cell<u32>>);
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, s: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(s)
     }
@@ -358,6 +361,7 @@ async fn call(h: &TillHandle, method: &str, uri: &str, body: Value) -> (u16, Val
     let req = Request::builder()
         .method(method)
         .uri(uri)
+        .header("X-Payment-Key", "55".repeat(32))
         .header("content-type", "application/json")
         .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) })
         .unwrap();
@@ -379,6 +383,15 @@ impl Fx {
 
     /// A request with headers (a bearer, a card link), polling the actor.
     async fn call_with(&mut self, method: &'static str, uri: &str, body: Value, headers: &[(&'static str, &str)]) -> (u16, Value) {
+        let mut bound = headers.to_vec();
+        let key = "55".repeat(32);
+        if !bound.iter().any(|(name, _)| name.eq_ignore_ascii_case("x-payment-key")) {
+            bound.push(("x-payment-key", &key));
+        }
+        self.call_raw(method, uri, body, &bound).await
+    }
+
+    async fn call_raw(&mut self, method: &'static str, uri: &str, body: Value, headers: &[(&'static str, &str)]) -> (u16, Value) {
         let h = self.handle.clone();
         let uri = uri.to_owned();
         let headers: Vec<(&'static str, String)> = headers.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
@@ -780,6 +793,9 @@ async fn a_pay_token_pays_only_with_its_own_card_link_and_reads_only_its_own_pay
     assert_eq!((f.opens.get(), f.signs.get(), f.ln.total_calls()), (0, 0, 0));
     assert_eq!(f.handle.pays().unwrap().store.lock().unwrap().all().len(), 0, "nothing recorded");
 
+    let (s, b) = f.call_raw("POST", "/v1/pay", req(&hour_invoice(10_000), "unbound"), &[]).await;
+    assert_eq!((s, b["error"].as_str()), (400, Some("payment_key_required")), "{b}");
+    assert_eq!(f.opens.get(), 0);
     // The POS (here: no token needed) pays with the card in the till's field.
     let (s, b) = f.post(req(&hour_invoice(10_000), "mine")).await;
     assert_eq!((s, b["state"].as_str(), b["pay_id"].as_u64()), (200, Some("paid"), Some(1)), "{b}");
@@ -802,6 +818,18 @@ async fn a_pay_token_pays_only_with_its_own_card_link_and_reads_only_its_own_pay
     let (s, b) = f.call_with("GET", "/v1/pay/1?client_ref=mine", Value::Null, &[pay_token]).await;
     assert_eq!((s, b["state"].as_str(), b["client_ref"].as_str()), (200, Some("paid"), Some("mine")), "{b}");
     assert!(b.get("preimage").is_none(), "{b}");
+    let other_key = "99".repeat(32);
+    for headers in [vec![pay_token], vec![pay_token, ("x-payment-key", other_key.as_str())]] {
+        let (s, b) = f.call_raw("GET", "/v1/pay/1?client_ref=mine", Value::Null, &headers).await;
+        assert_eq!((s, b["error"].as_str()), (404, Some("unknown_pay")), "{b}");
+    }
+    for headers in [vec![], vec![("x-payment-key", other_key.as_str())]] {
+        let (s, b) = f.call_raw("POST", "/v1/pay/1/refund", json!({}), &headers).await;
+        assert_eq!((s, b["error"].as_str()), (404, Some("unknown_pay")), "{b}");
+    }
+    assert_eq!(f.opens.get(), opens);
+    let saved = PayStore::open(f.dir.path().join("pays.json"))?.get(1).unwrap().clone();
+    assert!(saved.payer_key.is_some() && saved.payer_attestation.is_some() && saved.origin_hash.is_some());
     // The POS token reads any pay.
     assert_eq!(f.get("/v1/pay/1").await.0, 200);
     Ok(())
@@ -1096,7 +1124,8 @@ async fn a_pay_cut_off_after_its_charge_still_knows_the_card_that_paid() -> anyh
     let (s, b) = f.post(req(&bolt11, "cut")).await;
     assert_eq!(s, 500, "{b}");
     let rec = PayStore::open(PayStore::path_in(f.dir.path()))?.by_ref("cut").unwrap().clone();
-    assert_eq!((rec.state, rec.short_id), (PayState::Charging, None));
+    assert_eq!((rec.state, rec.short_id.as_deref()), (PayState::Charging, Some(card_id.as_str())));
+    assert!(rec.payer_key.is_some() && rec.payer_attestation.is_some());
     // The charge's sale recorded the card in the same append.
     let sales = SalesStore::open(f.dir.path().join("sales.json"))?;
     assert_eq!(sales.find_ref(&pay::charge_ref("cut")).unwrap().short_id.as_deref(), Some(card_id.as_str()));

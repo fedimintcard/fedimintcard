@@ -82,7 +82,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Smallest whole-sat payment representable by this mint's note denominations.
-fn ecash_step_sat(note_msat: u64) -> u64 {
+pub(super) fn ecash_step_sat(note_msat: u64) -> u64 {
     let note_msat = note_msat.max(1);
     let (mut a, mut b) = (note_msat, 1000);
     while b != 0 {
@@ -272,7 +272,7 @@ impl Engine<'_> {
         });
         Ok(json!({
             "ok": true,
-            "flash_sweep_paired": f.flash_grant.is_some(), "settings": f.settings.to_json(),
+            "fedi": super::fedi::view(f,self.dir), "flash_sweep_paired": f.flash_grant.is_some(), "settings": f.settings.to_json(),
             "register_sweep_paired": f.register_grant.is_some(), "auto_revision": f.auto_revision,
             "ecash_step_sat": ecash_step_sat(self.backend.min_note_msat()),
             "destination": f.destination.as_ref().map(Destination::to_json),
@@ -896,13 +896,16 @@ impl Engine<'_> {
             r.body["available_sat"] = json!(avail);
             return Err(r);
         }
-        let mut rec = Record::new(Kind::Ecash, Origin::Manual, Some(request_id), amount_msat, now_ms());
+        let origin = if super::fedi::owns(Some(&request_id)) { Origin::Auto } else { Origin::Manual };
+        let mut rec = Record::new(Kind::Ecash, origin, Some(request_id), amount_msat, now_ms());
         rec.fee_allowance_msat = quote;
         // Saved, with the tag the spend will carry, before the wallet spends.
         store.insert(rec.clone()).map_err(store_failed)?;
         let r = match self.backend.export(amount_msat, rec.export_tag()).await {
-            Ok((notes, face)) => {
-                rec.notes = Some(notes);
+            Ok(export) => {
+                let face = export.amount_msat;
+                rec.operation_id = Some(export.operation_id);
+                rec.notes = Some(export.notes);
                 rec.state = State::Exported;
                 if face != amount_msat {
                     rec.detail = Some(format!("the wallet handed out {face} msat for {amount_msat} msat"));
@@ -935,7 +938,8 @@ impl Engine<'_> {
             Ok(found) => {
                 for mut rec in recs {
                     match found.get(&rec.export_tag()) {
-                        Some(Tagged::Export { notes }) => {
+                        Some(Tagged::Export { notes, operation_id }) => {
+                            rec.operation_id = Some(operation_id.clone());
                             rec.notes = Some(notes.clone());
                             rec.state = State::Exported;
                             rec.detail = Some("found in the wallet's log after an interruption".into());
@@ -965,6 +969,9 @@ impl Engine<'_> {
     pub async fn reclaim(&self, id: &str, wait: Duration) -> Result<Record, Reply> {
         let mut store = self.store()?;
         let mut rec = store.get(id).cloned().ok_or_else(|| Reply::fail(404, "unknown_payout", "no such payout"))?;
+        if super::fedi::owns(rec.request_id.as_deref()) {
+            return Err(Reply::fail(409, "fedi_managed", "This Fedi transfer is reconciled with the receiving wallet."));
+        }
         if rec.state == State::Reclaiming {
             return self.follow_reclaim(&mut store, rec, wait, None).await;
         }
@@ -1065,6 +1072,9 @@ impl Engine<'_> {
     pub fn delivered(&self, id: &str) -> Result<Record, Reply> {
         let mut store = self.store()?;
         let mut rec = store.get(id).cloned().ok_or_else(|| Reply::fail(404, "unknown_payout", "no such payout"))?;
+        if super::fedi::owns(rec.request_id.as_deref()) {
+            return Err(Reply::fail(409, "fedi_managed", "This Fedi transfer is reconciled with the receiving wallet."));
+        }
         if rec.kind != Kind::Ecash || rec.state != State::Exported {
             return Err(with_payout(Reply::fail(409, "not_exported", "only exported eCash can be marked delivered"), &rec));
         }
@@ -1110,7 +1120,9 @@ impl Engine<'_> {
         self.resolve_exports(&mut store, exports).await;
 
         let f = store.file();
-        let due = f.settings.mode.auto()
+        let due = f.fedi.schedule.is_none()
+            && f.fedi.pending.is_none()
+            && f.settings.mode.auto()
             && f.halted.is_none()
             && f.destination.as_ref().is_some_and(|d| d.confirmed_at_ms > 0 && d.problem.is_none())
             && now >= f.next_auto_at_ms

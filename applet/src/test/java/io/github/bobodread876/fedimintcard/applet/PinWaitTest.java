@@ -167,7 +167,7 @@ class PinWaitTest {
             "the count and the wait in one transaction");
         assertTrue(count.indexOf("commitTransaction") < count.indexOf("resetAndUnblock"), "then the chip's counter refilled");
         String verifyPin = source("verifyPin");
-        assertTrue(verifyPin.indexOf("waitOwed(") > 0 && verifyPin.indexOf("waitOwed(") < verifyPin.indexOf("setIncomingAndReceive"), "the wait before anything is read");
+        assertTrue(verifyPin.indexOf("waitOwed(") > 0 && verifyPin.indexOf("waitOwed(") < verifyPin.indexOf("receiveExactly("), "the wait before anything is read");
         assertTrue(verifyPin.contains("tryPin("));
         assertTrue(source("changePin").contains("tryPin("), "CHANGE_PIN's old PIN through the same count");
     }

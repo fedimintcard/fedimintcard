@@ -64,7 +64,7 @@ final class PosController: ObservableObject {
         self.reader = reader
         pairing = store.load()
         health = pairing == nil ? .notPaired : .ok
-        self.offline.tillChanged(to: pairing?.baseURL)
+        self.offline.tillChanged(to: pairing)
     }
 
     // MARK: pairing
@@ -74,12 +74,13 @@ final class PosController: ObservableObject {
 
     /// Pairing `p` leaves what the phone holds for another till unsyncable: ask first.
     func pairingStrandsPayments(_ p: TillPairing) -> Bool {
-        strandsPayments(onPhone: paymentsOnPhone, pairedURL: pairing?.baseURL, kitTillURL: offline.kitTillURL, newURL: p.baseURL)
+        strandsPayments(onPhone: paymentsOnPhone, pairedID: pairing?.offlinePairingID, kitPairingID: offline.kitPairingID, newID: p.offlinePairingID)
     }
 
     func pair(_ p: TillPairing) {
         // First: a kit from another till never outlives the pairing it came with.
-        offline.tillChanged(to: p.baseURL)
+        if pairing != p { localTransport?.cancel() }
+        offline.tillChanged(to: p)
         store.save(p)
         pairing = p
         failures = 0
@@ -131,7 +132,7 @@ final class PosController: ObservableObject {
 
     /// PIN digits go to the pad only while the PIN screen shows; nothing about them is logged.
     func pinKey(_ k: Int?) {
-        guard case .enteringPin = state else { return }
+        guard state.isPINEntry else { return }
         switch k { case nil: flow.pinPad.backspace(); case .some(-1): flow.pinPad.clear(); case let d?: flow.pinPad.press(d) }
         syncPads()
     }
@@ -189,7 +190,7 @@ final class PosController: ObservableObject {
             if case .topUpInvoice(let b, _, _) = before, b.topupId == t.topupId {} else { watchInvoice(t) }
         }
         // The waiting top-up arriving changes the state, not the read: the countdown keeps going.
-        if case .balanceShown(let rid, _, _, _, _) = now {
+        if case .balanceShown(let rid, _, _, _, _) = now, !flow.needsFirstPIN {
             if case .balanceShown(let was, _, _, _, _) = before, was == rid {} else { startCountdown(rid) }
         }
         for fx in effects { run(fx) }
@@ -200,6 +201,15 @@ final class PosController: ObservableObject {
 
     private func run(_ fx: PosEffect) {
         switch fx {
+        case .setHolderPIN(let job, let binding, let old, let new):
+            let readerLink = link?.id
+            Task { [weak self] in
+                guard let self else { old?.wipe(); new.wipe(); return }
+                let r = await self.client.setHolderPIN(binding, old: old, new: new, cardLink: readerLink)
+                guard case .holderWriting(let active) = self.state, active == job else { return }
+                self.endCardJob(message: r == .confirmed ? "PIN saved" : "Check the balance again", ok: r == .confirmed)
+                self.send(.holderReply(job, r))
+            }
         case .startCardSession(let purpose): beginCardSession(purpose)
         case .endCardSession: endCardJob(message: nil, ok: false, cancel: true)
         case .failCardSession(let message): endCardJob(message: message, ok: false)
@@ -234,9 +244,10 @@ final class PosController: ObservableObject {
                 self.send(.chargeDone(chargeId: cid, result: r))
             }
         case .createTopUp(let cid, let msat, let ref, let card):
+            let scope = flow.holderBinding
             Task { [weak self] in
                 guard let self else { return }
-                let r = await self.client.createTopUp(amountMsat: msat, clientRef: ref, shortId: card)
+                let r = await self.client.createTopUp(amountMsat: msat, clientRef: ref, shortId: card, scope: scope)
                 self.send(.topUpCreated(createId: cid, result: r))
             }
         case .fetchWaiting(let rid, let sid):
@@ -294,7 +305,7 @@ final class PosController: ObservableObject {
         guard let p else { return }
         let c = client(for: p)
         guard case .ok(let s) = await c.status() else { return }
-        await offline.refreshKit(client: c, federationId: s.federationId, tillURL: p.baseURL)
+        await offline.refreshKit(client: c, federationId: s.federationId, pairing: p)
     }
 
     // MARK: card session + link
@@ -322,7 +333,7 @@ final class PosController: ObservableObject {
     }
 
     private func waitingForCard() -> Bool {
-        switch flow.state { case .waitingForCard, .balanceWaiting, .topUpWaitingForCard: return true; default: return false }
+        switch flow.state { case .waitingForCard, .balanceWaiting, .topUpWaitingForCard, .holderWaiting: return true; default: return false }
     }
 
     private func cardConnected(_ channel: CardChannel, gen: Int, url: URL?, token: String?, purpose: CardPurpose) async {
@@ -331,6 +342,7 @@ final class PosController: ObservableObject {
         switch purpose {
         case .charge, .chargeLocal: reader.update(alert: "Paying… keep the card on the phone")
         case .balance: reader.update(alert: "Reading… keep the card on the phone")
+        case .holderPIN: reader.update(alert: "Saving your PIN… keep the same card on the phone")
         case .topUp: reader.update(alert: "Loading… keep the card on the phone")
         }
         // Kept for a charge the phone takes itself: a held sale, or a till out of reach.
@@ -475,15 +487,17 @@ final class PosController: ObservableObject {
     private func offlineWork(status s: TillStatus, till: TillPairing) async {
         let c = client(for: till)
         if offline.kitRefreshDue() {
-            await offline.refreshKit(client: c, federationId: s.federationId, tillURL: till.baseURL)
+            await offline.refreshKit(client: c, federationId: s.federationId, pairing: till)
         }
+        guard pairing == till else { return }
         guard syncWanted else { phone = offline.snapshot; return }
-        let out = await offline.sync(client: c, tillURL: till.baseURL)
+        let out = await offline.sync(client: c, pairing: till)
+        guard pairing == till else { return }
         if out.drainedEmpty { syncWanted = false }
         guard out.synced > 0 else { phone = offline.snapshot; return }
         // A sync that synced asks for a new kit.
         if offline.kitRefreshDue() {
-            await offline.refreshKit(client: c, federationId: s.federationId, tillURL: till.baseURL)
+            await offline.refreshKit(client: c, federationId: s.federationId, pairing: till)
         }
         // The till holds them now: its count and the phone's move together, or not at all.
         guard case .ok(let fresh) = await c.status(), pairing == till else { return }

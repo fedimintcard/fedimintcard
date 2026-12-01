@@ -47,6 +47,7 @@ use tower::ServiceExt as _;
 
 #[derive(Default)]
 struct FakeCard {
+    attest_key: Option<String>,
     version: u64,
     mint_v2_federation: Option<String>,
     slots: Vec<(u8, String)>,
@@ -155,7 +156,7 @@ struct FakeOps {
     alerts: Mutex<Vec<String>>,
     /// `/offline-charges` refuses every report: `change_used` as `registry/src/offline.ts` answers
     /// a change nonce that already carries a note (409 `double_spend`, the change slots released,
-    /// the inputs live), any other value as a 422 with that reason.
+    /// the inputs live), `needs_reconciliation` as a temporary 503, any other value as a 422.
     refuse_reports: Mutex<Option<&'static str>>,
 }
 
@@ -274,6 +275,7 @@ async fn state(State(r): S, Path(id): Path<String>) -> Response {
         .collect();
     let mut v = json!({
         "version": c.version,
+        "attest_key": c.attest_key,
         "slots": c.slots.iter().map(|(s, k)| json!({"slot": s, "pubkey": k})).collect::<Vec<_>>(),
         "unkeyed_slots": unkeyed_of(c),
         "notes": c.notes,
@@ -397,6 +399,21 @@ async fn intent(State(r): S, Path(id): Path<String>, Json(b): Json<Value>) -> Re
     ok(json!({"ok": true, "version": c.version}))
 }
 
+async fn rejection_status(State(r): S, Path(id): Path<String>, Json(b): Json<Value>) -> Response {
+    if let Some(d) = r.down() {
+        return d;
+    }
+    let cards = r.cards.lock().unwrap();
+    let Some(tx) = cards.get(&id).and_then(|c| c.txs.iter().find(|tx| tx["txid"] == b["txid"] && tx["status"] == "rejected")) else {
+        return fail(404, "no matching rejection");
+    };
+    let outcomes = r.outcomes.lock().unwrap();
+    let Some(outcome) = outcomes.iter().find(|o| o["txid"] == tx["txid"] && o["accepted"] == false) else {
+        return fail(404, "no recorded rejection");
+    };
+    ok(json!({"ok":true, "short_id":id, "txid":tx["txid"], "observed_signed_hex":outcome["observed_signed_hex"]}))
+}
+
 async fn submitted(State(r): S, Path(id): Path<String>, Json(b): Json<Value>) -> Response {
     if let Some(d) = r.down() {
         return d;
@@ -446,7 +463,12 @@ async fn outcome(State(r): S, Path(id): Path<String>, Json(b): Json<Value>) -> R
     }
     let mut g = r.cards.lock().unwrap();
     let c = g.get_mut(&id).unwrap();
-    let Some(t) = c.txs.iter_mut().find(|t| t["txid"] == b["txid"]) else { return fail(404, "no such charge") };
+    let Some(t) = c.txs.iter_mut().find(|t| t["txid"] == b["txid"]) else {
+        return fail(404, &format!("no charge {} on card {id}", b["txid"].as_str().unwrap_or("")));
+    };
+    if b["accepted"] == false && t["signed_hex"] != b["observed_signed_hex"] {
+        return fail(409, "read the current charge and reconcile its submitted transaction");
+    }
     let change_nonces: Vec<Value> = t["change"].as_array().unwrap().iter().map(|ch| ch["nonce"].clone()).collect();
     if t["status"] != "open" {
         // A repeat: the registry replays the outcome it recorded when the same `accepted` comes
@@ -532,6 +554,9 @@ async fn offline_charges(State(r): S, Path(id): Path<String>, Json(b): Json<Valu
     assert!(b["signed_hex"].as_str().is_some_and(|s| !s.is_empty()) && b["signed_at"].as_u64().is_some_and(|t| t > 0), "{b}");
     assert!(b["tx_hex"].as_str().is_some_and(|s| !s.is_empty()), "{b}");
     if let Some(why) = *r.refuse_reports.lock().unwrap() {
+        if why == "needs_reconciliation" {
+            return fail(503, why);
+        }
         if why != "change_used" {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"ok": false, "reason": why}))).into_response();
         }
@@ -687,7 +712,9 @@ async fn serve(r: Arc<FakeOps>) -> String {
         .route("/cards/{id}/state", get(state))
         .route("/cards/{id}/intent", post(intent))
         .route("/cards/{id}/submitted", post(submitted))
+        .route("/cards/{id}/rejection-status", post(rejection_status))
         .route("/cards/{id}/outcome", post(outcome))
+        .route("/cards/{id}/rejection", post(outcome))
         .route("/cards/{id}/load/outcome", post(load_outcome))
         .route("/cards/{id}/slots/{slot}", put(renew))
         .route("/cards/{id}/slot-keys", post(slot_keys))
@@ -706,6 +733,9 @@ async fn serve(r: Arc<FakeOps>) -> String {
 struct Shared(Rc<RefCell<SoftCard>>);
 
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(slot)
     }
@@ -755,10 +785,17 @@ fn provision_keys(reg: &FakeOps, card: &Rc<RefCell<SoftCard>>, slots: &[u8]) -> 
         fedimint_card_old_card_pin::open_pin_session(&mut *c).unwrap();
         c.forget_received();
     }
+    let attest_key =
+        fedimint_card_host_card::trust_card(&mut *c, &reg.cert_pub()).ok().map(|trust| hex::encode(trust.certificate().attest_key));
     let id = short_id_of(&keys[0]);
     reg.cards.lock().unwrap().insert(
         id.clone(),
-        FakeCard { version: 1, slots: slots.iter().zip(&keys).map(|(s, k)| (*s, k.to_string())).collect(), ..Default::default() },
+        FakeCard {
+            version: 1,
+            attest_key,
+            slots: slots.iter().zip(&keys).map(|(s, k)| (*s, k.to_string())).collect(),
+            ..Default::default()
+        },
     );
     id
 }
@@ -979,15 +1016,13 @@ async fn a_till_that_cannot_get_the_certificate_key_sends_no_pin() -> anyhow::Re
     let tries = card.borrow_mut().get_state()?.wrong_tries;
     t.tap(&card);
     t.cw.pin = Some(b"1234".to_vec());
-    let base = t.ops.attach(&mut t.cw).await?;
-    assert_eq!(t.cw.ops.as_ref().unwrap().cert_key, None);
-    let e = t.cw.verify_pin_session().unwrap_err();
+    let e = t.ops.attach(&mut t.cw).await.err().expect("missing issuer key must stop attach");
+    assert!(t.cw.ops.is_none());
     let class = fedimint_card_sidecar::till::classify(&e);
     assert_eq!((class.status, class.code), (503, "offline_not_ready"), "{e:#}");
     assert!(format!("{e:#}").contains("no PIN was sent"), "{e:#}");
     assert!(!card.borrow().nonce_live(), "no GET_NONCE was asked");
     assert_eq!(card.borrow_mut().get_state()?.wrong_tries, tries, "no try was spent");
-    Ops::finish(&mut t.cw, base).await;
     t.cw.pin = None;
     // What the merchant's app is told: the API answer for this refusal.
     let reply = fedimint_card_sidecar::till::error_reply(&e);
@@ -1170,6 +1205,104 @@ async fn an_offline_charges_change_left_unsigned_is_signed_at_a_later_tap() -> a
 }
 
 // ------------------------------------------------------------------ (b) offline, then the sender
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reported_entry_without_a_known_outcome_stays_pending_and_replays_once() -> anyhow::Result<()> {
+    let mut t = Till::new(OfflineConfig::default()).await?;
+    let card = v3_card();
+    provision(&t.reg, &card);
+    t.load(&card, &[1 << 16]).await?;
+    t.set_down(true);
+    let (status, _) = t.charge(&card, 20_000, "offline-replay").await;
+    assert_eq!(status, 200);
+    let original = t.off.queue.lock().unwrap().file.charges[0].clone();
+    let replay_report = |t: &Till| {
+        let mut entry = original.clone();
+        entry.state = ChargeState::Reported;
+        t.off.queue.lock().unwrap().commit(|f| f.charges = vec![entry])
+    };
+    // The queue alone records a report. No card transaction, wallet credit, registry decision,
+    // or federation confirmation exists. Losing the local card record cannot prove a sale.
+    let pending_sale = t.sale("offline-replay");
+    let card_file = t.ops.card_path(&original.short_id);
+    let initial_state = StateStore::open(&card_file)?.state;
+    let mut stranded = StateStore::open(&card_file)?;
+    stranded.state.host_pending = original.host.clone();
+    assert!(!stranded.state.host_pending.is_empty());
+    for item in &mut stranded.state.host_pending {
+        item.out_idx = None;
+    }
+    stranded.save()?;
+    replay_report(&t)?;
+    t.set_down(false);
+    let wait = t.send().await;
+    assert!(wait["settled"].as_array().unwrap().is_empty(), "{wait}");
+    assert_eq!(t.off.stats().queued, 1);
+    assert!(t.sale("offline-replay").collection_pending);
+    assert!(!StateStore::open(&card_file)?.state.host_pending.is_empty(), "the incomplete legacy collection still owns its notes");
+    stranded.state = initial_state;
+    stranded.save()?;
+    // Finish the ordinary sale once, then restore only the older queue file, as after a cut
+    // between the card/ledger writes and the queue write. Its single receipt survives replay.
+    t.off.queue.lock().unwrap().commit(|f| f.charges = vec![original.clone()])?;
+    let done = t.send().await;
+    assert_eq!(done["settled"], json!([original.txid]), "{done}");
+    let wallet = t.cw.wallet.balance_msat().await?;
+    let sale = t.sale("offline-replay");
+    // Replay with a measured wallet credit, but only a stale pending sale in the ledger's
+    // write-failure memo. Finishing must update that saved receipt before clearing the queue.
+    let credit = t.sales.lock().unwrap().file.wallet_credits[&original.txid];
+    let private = tempfile::tempdir()?;
+    let path = private.path().join("sales.json");
+    let mut ledger = SalesStore::open(&path)?;
+    std::fs::create_dir(&path)?;
+    assert!(ledger.append(pending_sale).is_err());
+    std::fs::remove_dir(&path)?;
+    ledger.record_wallet_credit(&original.txid, credit.notes_msat, credit.wallet_credit_msat)?;
+    t.sales = Arc::new(Mutex::new(ledger));
+    replay_report(&t)?;
+    let again = t.send().await;
+    assert_eq!(again["settled"], json!([original.txid]), "{again}");
+    assert_eq!(t.cw.wallet.balance_msat().await?, wallet);
+    let saved = SalesStore::open(&path)?;
+    let after = saved.find_ref("offline-replay").unwrap();
+    assert_eq!(after.txid, sale.txid);
+    assert_eq!(after.received_msat, sale.received_msat);
+    assert!(!after.collection_pending);
+    assert_eq!(saved.file.sales.len(), 1);
+    assert_eq!(t.off.stats().queued, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_durable_double_spend_repairs_a_missing_receipt_and_retries_a_failed_write() -> anyhow::Result<()> {
+    let mut t = Till::new(OfflineConfig::default()).await?;
+    let card = v3_card();
+    provision(&t.reg, &card);
+    t.load(&card, &[1 << 16]).await?;
+    t.set_down(true);
+    let (status, _) = t.charge(&card, 20_000, "loss-after-cut").await;
+    assert_eq!(status, 200);
+    let txid = t.sale("loss-after-cut").txid;
+    t.off.queue.lock().unwrap().set(&txid, |c| c.state = ChargeState::DoubleSpent)?;
+    t.off = Offline::open(t.dir.path(), OfflineConfig::default())?;
+    let private = tempfile::tempdir()?;
+    let path = private.path().join("sales.json");
+    t.sales = Arc::new(Mutex::new(SalesStore::open(&path)?));
+    let blocked = path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked)?;
+    let interrupted = t.send().await;
+    assert!(!interrupted["errors"].as_array().unwrap().is_empty(), "{interrupted}");
+    std::fs::remove_dir(&blocked)?;
+    let fixed = t.send().await;
+    assert!(fixed["errors"].as_array().unwrap().is_empty(), "{fixed}");
+    let saved = SalesStore::open(&path)?;
+    assert_eq!(saved.file.sales.len(), 1);
+    let sale = saved.find_ref("loss-after-cut").unwrap();
+    assert!(sale.double_spent && sale.received_msat == 0);
+    assert_eq!(t.off.stats().double_spent, 1);
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offline_charge_is_queued_then_sent_and_its_change_lands_on_the_card() -> anyhow::Result<()> {
@@ -1383,6 +1516,9 @@ impl PulledAt {
 }
 
 impl Card for PulledAt {
+    fn trusted_slot_keys(&self) -> bool {
+        self.card.trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.here()?;
         self.card.gen_key(slot)
@@ -2216,7 +2352,7 @@ fn spoil_signatures(t: &Till, signed_hex: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_charge_the_federation_rejects_releases_its_note_and_change_and_the_note_pays_again() -> anyhow::Result<()> {
+async fn a_refused_signed_charge_keeps_its_inputs_change_and_merchant_claim() -> anyhow::Result<()> {
     let mut t = Till::new(OfflineConfig::default()).await?;
     let card = v3_card();
     let id = provision(&t.reg, &card);
@@ -2237,53 +2373,13 @@ async fn a_charge_the_federation_rejects_releases_its_note_and_change_and_the_no
     }
     t.set_down(false);
     let sent = t.send().await;
-    assert_eq!(sent["rejected"].as_array().unwrap().len(), 1, "{sent}");
-    let txid = body["txid"].as_str().unwrap();
-    assert!(
-        t.reg.outcomes.lock().unwrap().iter().any(|o| o["txid"] == txid && o["accepted"] == false),
-        "the rejection reached the registry"
-    );
-    let detail = t.off.queue.lock().unwrap().file.charges[0].detail.clone().unwrap();
-    assert!(detail.contains("released at its next online tap"), "{detail}");
-    let mut want: Vec<u64> = inputs.iter().chain(&change).copied().collect();
-    want.sort();
-    let listed: Vec<u64> = t.reg.cards.lock().unwrap()[&id].releases.iter().map(|r| r["slot"].as_u64().unwrap()).collect();
-    assert_eq!(listed, want);
+    assert_eq!(sent["rejected"], json!([]), "{sent}");
+    assert_eq!(sent["settled"], json!([]), "{sent}");
+    assert!(t.reg.cards.lock().unwrap()[&id].releases.is_empty());
     assert_eq!(slot_states(&card, &inputs), vec![SlotState::Spent]);
-
-    // The next online tap releases the input: a note again. The change slots carry the rejected
-    // sale's dead notes, so they stay CHANGE until a tap has checked the PIN.
-    assert!(change.iter().all(|s| *s >= 24), "{body}");
-    let old_keys: Vec<String> = change.iter().map(|s| card.borrow_mut().get_pub(*s as u8).unwrap().to_string()).collect();
-    t.tap(&card);
-    let r = card_balance_job(&mut t.cw, Some(&t.ops), &t.sales).await;
-    assert_eq!(r.status, 200, "{:?}", r.body);
-    assert_eq!(slot_states(&card, &inputs), vec![SlotState::Note]);
-    assert!(slot_states(&card, &change).iter().all(|s| *s == SlotState::Change), "{:?}", slot_states(&card, &change));
-    // A wrong PIN releases nothing.
-    t.tap(&card);
-    t.cw.pin = Some(b"9999".to_vec());
-    let r = t.ops.attach(&mut t.cw).await;
-    t.cw.pin = None;
-    assert!(r.is_err(), "the wrong PIN ends the tap");
-    assert!(slot_states(&card, &change).iter().all(|s| *s == SlotState::Change), "{:?}", slot_states(&card, &change));
-    // The right PIN: each change slot released and re-keyed in one step, with the spare reserve
-    // off (it keys nothing): the unit is outside its budget. The registry hears the new keys.
-    t.cw.spares = fedimint_card_sidecar::ops::SpareConfig { target: 12, max_per_tap: 0 };
-    t.attach_tap(&card).await?;
-    t.cw.spares = Default::default();
-    assert!(slot_states(&card, &change).iter().all(|s| *s == SlotState::Keyed), "{:?}", slot_states(&card, &change));
-    for (s, old) in change.iter().zip(&old_keys) {
-        let new = card.borrow_mut().get_pub(*s as u8)?.to_string();
-        assert_ne!(&new, old, "slot {s} re-keyed");
-        let reg = t.reg.cards.lock().unwrap()[&id].slots.iter().find(|(x, _)| u64::from(*x) == *s).map(|(_, k)| k.clone());
-        assert_eq!(reg.as_deref(), Some(new.as_str()), "the registry has slot {s}'s new key");
-    }
-    // And that note pays an online charge.
-    let (status, body) = t.charge(&card, 20_000, "f2").await;
-    assert_eq!(status, 200, "{body}");
-    assert!(body.get("offline").is_none(), "{body}");
-    assert_eq!(slots_of(&body, "inputs"), inputs);
+    assert!(slot_states(&card, &change).iter().all(|s| *s == SlotState::Change));
+    assert_eq!(t.off.queue.lock().unwrap().file.charges[0].state, ChargeState::Reported);
+    assert_eq!(t.sale("f1").received_msat, 0);
     Ok(())
 }
 
@@ -2301,16 +2397,23 @@ async fn a_change_slot_released_but_not_rekeyed_is_rekeyed_at_the_next_pin_tap()
     assert_eq!(status, 200, "{body}");
     let change = slots_of(&body, "change");
     assert!(!change.is_empty() && change.iter().all(|s| *s >= 24), "{body}");
-    {
-        let signed = t.off.queue.lock().unwrap().file.charges[0].signed_hex.clone().unwrap();
-        let spoiled = spoil_signatures(&t, &signed);
-        let mut q = t.off.queue.lock().unwrap();
-        q.file.charges[0].signed_hex = Some(spoiled);
-        q.save()?;
-    }
+    let nonce = t.off.queue.lock().unwrap().file.charges[0].inputs[0].nonce.clone();
+    t.reg.set_note_status(&id, &nonce, "spent");
     t.set_down(false);
     let sent = t.send().await;
-    assert_eq!(sent["rejected"].as_array().unwrap().len(), 1, "{sent}");
+    assert_eq!(sent["double_spent"].as_array().unwrap().len(), 1, "{sent}");
+
+    // A recovered register can also hold dead change rows on these keys.
+    // Re-keying is required only when this evidence exists.
+    let saved_change = serde_json::to_value(&t.off.queue.lock().unwrap().file.charges[0].change)?;
+    {
+        let mut cards = t.reg.cards.lock().unwrap();
+        let saved = cards.get_mut(&id).unwrap();
+        add_change(saved, &body["txid"], saved_change.as_array().unwrap());
+        for n in saved.notes.iter_mut().filter(|n| n["txid"] == body["txid"]) {
+            n["status"] = json!("dead");
+        }
+    }
 
     // The cut: RELEASE took, the re-key did not.
     let slot = change[0] as u8;
@@ -2351,7 +2454,7 @@ impl Till {
     async fn report_only(&mut self) -> fedimint_card_sidecar::offline::Sent {
         self.off.reach.reset();
         let mut sent = fedimint_card_sidecar::offline::Sent::default();
-        fedimint_card_sidecar::offline::report(&self.off, &self.ops, None, &mut sent).await;
+        fedimint_card_sidecar::offline::report(&self.off, &self.ops, &self.keys(), None, &mut sent).await;
         sent
     }
 }
@@ -2412,6 +2515,33 @@ async fn never_sent(t: &Till, id: &str, txid: &str, inputs: &[String], entry: &V
     let file = StateStore::open(t.ops.card_path(id))?.state;
     assert!(!file.pending_txs.iter().any(|p| p.txid == txid), "{at}: the card's file holds the sale");
     assert_eq!(&queue_entry(t, txid)?, entry, "{at}: the queue entry changed");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciliation_unavailable_keeps_the_signed_receipt_until_the_registry_returns_its_outcome() -> anyhow::Result<()> {
+    let mut t = Till::new(OfflineConfig::default()).await?;
+    let (card, phone, kit) = phone_and_card(&mut t, &[1 << 16]).await?;
+    let charge = phone.take(&card, &kit, 20_000, "reconciliation-retry")?;
+    assert_eq!(statuses(&t.ingest(&phone.id(), phone.drained())), vec![("queued", None)]);
+    let signed = queue_entry(&t, &charge.txid)?;
+    assert!(signed["signed_hex"].as_str().is_some_and(|s| !s.is_empty()));
+    *t.reg.refuse_reports.lock().unwrap() = Some("needs_reconciliation");
+    let delayed = t.send().await;
+    assert!(delayed["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap_or_default().contains("503")));
+    assert_eq!(delayed["refused"], json!([]));
+    assert_eq!(delayed["double_spent"], json!([]));
+    assert_eq!(queue_entry(&t, &charge.txid)?, signed);
+    *t.reg.refuse_reports.lock().unwrap() = Some("change_used");
+    let terminal = t.send().await;
+    assert_eq!(terminal["double_spent"], json!([charge.txid]));
+    assert_eq!(terminal["settled"], json!([]));
+    let retained = queue_entry(&t, &charge.txid)?;
+    assert_eq!(retained["state"], serde_json::to_value(ChargeState::DoubleSpent)?);
+    assert_eq!(retained["signed_hex"], signed["signed_hex"]);
+    assert_eq!(t.send().await["double_spent"], json!([]));
+    assert_eq!(queue_entry(&t, &charge.txid)?, retained);
+    assert_eq!(t.reg.reports.lock().unwrap().len(), 2);
     Ok(())
 }
 
@@ -3363,6 +3493,9 @@ impl Watched {
 }
 
 impl Card for Watched {
+    fn trusted_slot_keys(&self) -> bool {
+        self.card.trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.count()?;
         self.card.gen_key(slot)
@@ -3759,14 +3892,13 @@ async fn a_second_till_that_only_the_signed_notes_could_pay_answers_notes_held()
     Ok(())
 }
 
-/// The first till posts the bytes of a charge the second till recorded rejected, after its own
-/// post reached the registry late: the registry answers 409, the first till does not send them,
-/// and the card pays its next sale.
+/// A legacy rejection with late signed bytes carries no evidence for the originally recorded
+/// decision. A retry preserves the original claim and never submits those bytes.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_till_does_not_send_a_charge_recorded_rejected_and_the_card_pays_again() -> anyhow::Result<()> {
+async fn a_legacy_rejection_with_unconfirmed_bytes_preserves_the_first_tills_claim() -> anyhow::Result<()> {
     let (mut t, card, id, first, first_file, (status, body)) = second_till_after_a_dropped_charge(20_000).await?;
     assert_eq!(status, 200, "{body}");
-    // The first till's post of the signed bytes reaches the registry late.
+    // A historical row has bytes that arrived after the other till recorded an unsigned outcome.
     {
         let mut g = t.reg.cards.lock().unwrap();
         let tx = g.get_mut(&id).unwrap().txs.iter_mut().find(|x| x["txid"] == json!(first.txid)).unwrap();
@@ -3774,14 +3906,17 @@ async fn the_first_till_does_not_send_a_charge_recorded_rejected_and_the_card_pa
         tx["signed_hex"] = json!(first.tx_hex);
     }
     std::fs::write(t.ops.card_path(&id), &first_file)?;
-    let (status, body) = t.charge(&card, 20_000, "a2").await;
-    assert_eq!(status, 200, "{body}");
-    assert_ne!(body["txid"], json!(first.txid), "{body}");
-    assert!(t.pending(&id).is_empty(), "{:?}", t.pending(&id));
+    t.tap(&card);
+    let before = t.cw.wallet.balance_msat().await?;
+    let _ = card_balance_job(&mut t.cw, Some(&t.ops), &t.sales).await;
+    let reopened = StateStore::open(t.ops.card_path(&id))?;
+    assert!(reopened.state.pending_txs.iter().any(|p| p.txid == first.txid && p.tx_hex == first.tx_hex));
+    assert!(reopened.state.host_pending.iter().any(|p| p.group == first.txid));
+    assert_eq!(t.cw.wallet.balance_msat().await?, before);
     let old: fedimint_core::TransactionId = first.txid.parse().map_err(|_| anyhow::anyhow!("txid"))?;
     let sent = tokio::time::timeout(Duration::from_secs(3), t.cw.wallet.client.api().await_transaction(old)).await;
     assert!(sent.is_err(), "the rejected charge never reached the federation");
-    assert_eq!(t.sales_count(), 2);
+    assert_eq!(t.sales_count(), 1);
     Ok(())
 }
 
@@ -4199,15 +4334,16 @@ async fn a_card_another_registry_certified_costs_one_fetch_a_tap_and_is_refused(
     let kept = fedimint_card_sidecar::claim::read_cert_key(t.dir.path())?;
     let n0 = cert_fetches(&t);
     for tap in 1..=3 {
-        t.attach_tap(&card).await?;
+        let error = t.attach_tap(&card).await.expect_err("foreign issuer");
+        assert_eq!(fedimint_card_sidecar::till::classify(&error).code, "card_not_genuine");
         assert_eq!(cert_fetches(&t) - n0, tap, "one fetch a tap");
     }
     assert_eq!(fedimint_card_sidecar::claim::read_cert_key(t.dir.path())?, kept, "the till's key stays");
     t.off.reach.reset();
     let n1 = cert_fetches(&t);
-    // It holds no note this till can see, so the sale is refused before any PIN.
+    // The issuer is checked before planning the sale or asking for the PIN.
     let (status, body) = t.charge(&card, 20_000, "fake").await;
-    assert_eq!((status, body["error"].as_str()), (402, Some("insufficient")), "{body}");
+    assert_eq!((status, body["error"].as_str()), (403, Some("card_not_genuine")), "{body}");
     assert_eq!(cert_fetches(&t) - n1, 2, "a charge's tap: the probe and one check");
     t.tap(&card);
     t.cw.pin = Some(TEST_PIN.to_vec());
@@ -4231,7 +4367,8 @@ async fn with_the_registry_unreachable_the_till_keeps_its_old_key() -> anyhow::R
     fedimint_card_sidecar::claim::write_cert_key(t.dir.path(), &stale)?;
     t.cw.cert_key = Some(stale.clone());
     t.reg.cert_down.store(true, Ordering::SeqCst);
-    t.attach_tap(&card).await?;
+    let error = t.attach_tap(&card).await.expect_err("stale issuer key");
+    assert_eq!(fedimint_card_sidecar::till::classify(&error).code, "card_not_genuine");
     assert_eq!(t.cw.cert_key.as_deref(), Some(stale.as_str()), "the old key stays");
     assert_eq!(fedimint_card_sidecar::claim::read_cert_key(t.dir.path())?.as_deref(), Some(stale.as_str()));
     t.tap(&card);
@@ -4283,5 +4420,36 @@ async fn mint_v2_offline_receipt_tracks_the_single_net_wallet_credit() -> anyhow
     assert!(credit.wallet_credit_msat < credit.notes_msat);
     t.send().await;
     assert_eq!(t.cw.wallet.balance_msat().await?, balance);
+    Ok(())
+}
+
+/// A valid charge taken at zero fees survives a later fee schedule, an app restart and the return
+/// of its original schedule. The saved receipt remains bound to the issuing kit's phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_phone_charge_waits_for_compatible_fees_then_credits_once() -> anyhow::Result<()> {
+    let mut t = Till::new_fees(OfflineConfig::default(), false).await?;
+    let (card, phone, kit) = phone_and_card(&mut t, &[1 << 16]).await?;
+    let before = t.cw.wallet.balance_msat().await?;
+    let charge = phone.take(&card, &kit, 1 << 16, "fee-drift")?;
+    let mut higher = t.keys();
+    higher.fee = fedimint_card_pos_core::mint::MintFee::V1(fedimint_mint_common::config::FeeConsensus::new(0)?);
+    let ingest = pool::ingest(&t.off.queue, &t.off.pool, &higher, &t.sales, &phone.id(), phone.drained(), now_ms());
+    assert_eq!(statuses(&ingest), vec![("queued", None)]);
+    t.off = Offline::open(t.dir.path(), OfflineConfig::default())?;
+    let mut sent = fedimint_card_sidecar::offline::Sent::default();
+    fedimint_card_sidecar::offline::report(&t.off, &t.ops, &higher, None, &mut sent).await;
+    assert!(sent.reported.is_empty() && !sent.errors.is_empty());
+    assert!(t.reg.reports.lock().unwrap().is_empty());
+    let held = t.off.queue.lock().unwrap().file.charges[0].clone();
+    assert_eq!(held.signed_hex, charge.signed_hex);
+    assert!(held.detail.is_some() && !held.host.is_empty());
+    assert_eq!((t.sale("fee-drift").received_msat, t.cw.wallet.balance_msat().await?), (0, before));
+    assert_eq!(statuses(&t.ingest(&Phone::new().id(), phone.drained())), vec![("refused", Some("pool_entry_unknown"))]);
+    let result = t.send().await;
+    assert_eq!(result["settled"], json!([charge.txid]), "{result}");
+    assert_eq!(statuses(&t.ingest(&phone.id(), phone.drained())), vec![("already", None)]);
+    assert_eq!(statuses(&t.ingest(&Phone::new().id(), phone.drained())), vec![("refused", Some("pool_entry_unknown"))]);
+    assert_eq!(t.cw.wallet.balance_msat().await? - before, charge.till_msat);
+    assert_eq!(t.sales.lock().unwrap().file.wallet_credits.len(), 1);
     Ok(())
 }

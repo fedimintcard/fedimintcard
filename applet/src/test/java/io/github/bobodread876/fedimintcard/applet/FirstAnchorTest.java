@@ -120,7 +120,7 @@ class FirstAnchorTest {
             assertSw(0x9000, d.tx(SET_REGISTRY_KEY, 0, TEST_REGISTRY_KEY));
             assertEquals(0x9000, header(d, net(F)));
             d.genKey(0);
-            assertSw(0x9000, d.tx(SET_NOTE, 0, d.note(0, 1000)));
+            assertSw(0x6984, d.tx(SET_NOTE, 0, d.note(0, 1000)));
             ((byte[]) d.field("state"))[0] = (byte) st;   // REFLECTION for ST_CHANGE: change owed to the slot
             d.select();
             assertEquals(0x9000, header(d, grown(T0)), "the tip, state " + st);

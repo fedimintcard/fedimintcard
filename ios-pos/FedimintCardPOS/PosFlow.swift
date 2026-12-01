@@ -2,7 +2,7 @@ import Foundation
 
 enum ErrorKind: Equatable, CaseIterable {
     case badRequest, busy, noCard, relayUnreachable, cardError, insufficient, notesHeld, noExactPlan
-    case declined, undecided, recovering, conflict, pinRequired, wrongPin, pinWait, oldCard, signCheckFailed, cardChanged
+    case declined, undecided, recovering, conflict, pinRequired, holderPINRequired, wrongPin, pinWait, oldCard, signCheckFailed, cardChanged
     case unknownCard, wrongFederation, opsUnreachable, opsRefused, cardLinkGone, unauthorized, `internal`, unknown
     /// Offline, the price needs change and the card has no slot for it (not a full card).
     case offlineNoChangeRoom
@@ -42,6 +42,7 @@ enum ErrorKind: Equatable, CaseIterable {
         case .undecided: return .undecided
         case .recovering: return .recovering
         case .conflict: return .conflict
+        case .holderPINRequired: return .holderPINRequired
         case .pinRequired: return .pinRequired
         case .wrongPin: return .wrongPin
         case .pinWait: return .pinWait
@@ -149,9 +150,21 @@ func balanceProblem(_ r: BalanceResult) -> BalanceProblem {
 }
 
 /// `chargeLocal`: a sale the phone takes itself, with no card link to the till.
-enum CardPurpose: Equatable { case charge, chargeLocal, balance, topUp }
+enum CardPurpose: Equatable { case charge, chargeLocal, balance, topUp, holderPIN }
+
+enum HolderPINStep: String, Equatable {
+    case old = "Enter your current PIN"
+    case new = "Choose your new PIN"
+    case confirm = "Confirm your new PIN"
+}
 
 enum PosState: Equatable {
+    case holderEntry(HolderPINStep, mismatch: Bool)
+    case holderWaiting, holderWriting(Int), holderFinished(String)
+    var isPINEntry: Bool {
+        switch self { case .enteringPin, .holderEntry: return true; default: return false }
+    }
+
     case entering
     /// The holder types the PIN. The digits are in `PosFlow.pinPad`, never here. `returnTo` is the
     /// unresolved error that asked for the PIN (cancel goes back to it); nil goes back to the amount.
@@ -218,7 +231,8 @@ enum PosEvent: Equatable {
     /// On the balance screen: charge this card (the amount keypad, then the charge).
     case chargeCardPressed
     /// On the balance screen: top up this card.
-    case topUpPressed
+    case topUpPressed, changePINPressed
+    case holderReply(Int, HolderPINReply)
     /// On the top-up keypad.
     case createInvoicePressed, showInvoicePressed
     case topUpCreated(createId: Int, result: TopUpReply<TopUp>)
@@ -243,6 +257,7 @@ struct TopUpFailure: Equatable {
 }
 
 enum PosEffect {
+    case setHolderPIN(Int, HolderPINBinding, Pin?, Pin)
     case startCardSession(CardPurpose)
     case endCardSession
     /// `pin` is handed over to the request, which wipes it once the body is built.
@@ -271,6 +286,10 @@ final class PosFlow {
     let topUpPad = AmountPad()
     /// The card of the last balance read, and the card a top-up started from it is for: sent with
     /// every create so the till fits the amount to that card's free slots.
+    private(set) var holderBinding: HolderPINBinding?
+    var needsFirstPIN: Bool { holderBinding?.first == true }
+    private var oldHolderPIN: Pin?
+    private var newHolderPIN: Pin?
     private var shownCard: String?
     private(set) var topUpCard: String?
     let pinPad = PinPad()
@@ -308,9 +327,13 @@ final class PosFlow {
     }
 
     /// True while any PIN digits are typed on the pad or held for the card.
-    var holdsPin: Bool { heldPin != nil || pinPad.length > 0 }
+    var holdsPin: Bool { heldPin != nil || pinPad.length > 0 || oldHolderPIN != nil || newHolderPIN != nil }
 
     private func dropPin() {
+        oldHolderPIN?.wipe()
+        newHolderPIN?.wipe()
+        oldHolderPIN = nil
+        newHolderPIN = nil
         pinPad.clear()
         heldPin?.wipe()
         heldPin = nil
@@ -446,7 +469,73 @@ final class PosFlow {
         return []
     }
 
+    private func holderPIN(_ e: PosEvent, _ s: PosState) -> [PosEffect]? {
+        switch (e, s) {
+        case (.topUpPressed, .balanceShown) where holderBinding?.first == true:
+            dropPin()
+            state = .holderEntry(.new, mismatch: false)
+        case (.changePINPressed, .balanceShown) where holderBinding?.first == false:
+            dropPin()
+            state = .holderEntry(.old, mismatch: false)
+        case (.pinConfirmed, .holderEntry(let step, _)):
+            guard let entry = pinPad.take() else { return [] }
+            switch step {
+            case .old:
+                oldHolderPIN = entry
+                state = .holderEntry(.new, mismatch: false)
+            case .new:
+                newHolderPIN = entry
+                state = .holderEntry(.confirm, mismatch: false)
+            case .confirm:
+                defer { entry.wipe() }
+                guard let chosen = newHolderPIN,
+                      chosen.withBytes({ a in entry.withBytes { a == $0 } }) else {
+                    dropPin()
+                    state = .holderEntry(holderBinding?.first == true ? .new : .old, mismatch: true)
+                    return []
+                }
+                state = .holderWaiting
+                return [.startCardSession(.holderPIN)]
+            }
+        case (.cardPresent, .holderWaiting):
+            guard let binding = holderBinding, let chosen = newHolderPIN else { return [] }
+            let old = oldHolderPIN
+            oldHolderPIN = nil
+            newHolderPIN = nil
+            let job = id()
+            state = .holderWriting(job)
+            return [.setHolderPIN(job, binding, old, chosen)]
+        case (.holderReply(let job, let result), .holderWriting(let current)) where job == current:
+            dropPin()
+            switch result {
+            case .confirmed where holderBinding?.first == true:
+                topUpPad.clear()
+                topUpCard = shownCard
+                state = .topUpEntering
+            case .confirmed: state = .holderFinished("Your PIN has changed.")
+            case .declined(let message): state = .holderFinished(message)
+            case .uncertain: state = .holderFinished("Check the balance again. If the card still needs its first PIN, enter the one you just chose.")
+            }
+        case (.cancelPressed, .holderEntry), (.backPressed, .holderEntry),
+             (.cancelPressed, .holderWaiting), (.backPressed, .holderWaiting),
+             (.backgrounded, .holderEntry), (.backgrounded, .holderWaiting), (.backgrounded, .holderWriting):
+            dropPin()
+            state = .entering
+            return [.endCardSession]
+        case (.cardSessionEnded, .holderWaiting), (.linkFailed, .holderWaiting):
+            dropPin()
+            state = .holderFinished("Check the balance and try the same card again.")
+            return [.endCardSession]
+        case (.donePressed, .holderFinished), (.backPressed, .holderFinished):
+            state = .entering
+        default: return nil
+        }
+        return []
+    }
+
     private func balance() -> [PosEffect] {
+        holderBinding = nil
+        shownCard = nil
         state = .balanceWaiting
         return [.startCardSession(.balance)]
     }
@@ -454,6 +543,7 @@ final class PosFlow {
     @discardableResult
     func dispatch(_ e: PosEvent) -> [PosEffect] {
         let s = state
+        if let fx = holderPIN(e, s) { return fx }
         if let fx = topUp(e, s) { return fx }
         switch (e, s) {
         case (.chargePressed, .entering):
@@ -561,16 +651,17 @@ final class PosFlow {
             switch r {
             case .read(let b):
                 shownCard = b.shortId
+                holderBinding = b.holderPIN
                 state = .balanceShown(readId: cur, liveMsat: b.liveMsat, strandedMsat: b.strandedMsat, strandedUntilMs: b.strandedUntilMs)
                 // The balance shows at once; a paid top-up waiting for this card is offered when
                 // the till answers.
-                if let sid = b.shortId { return [.fetchWaiting(readId: cur, shortId: sid)] }
+                if b.holderPIN?.first != true, let sid = b.shortId { return [.fetchWaiting(readId: cur, shortId: sid)] }
             case .refused(_, let d): state = .balanceFailed(balanceProblem(r), detail: d)
             case .failed(let te):
                 if case .badResponse(let d) = te { state = .balanceFailed(balanceProblem(r), detail: d) }
                 else { state = .balanceFailed(balanceProblem(r), detail: "") }
             }
-        case (.balanceExpired(let rid), .balanceShown(let cur, _, _, _, _)) where rid == cur:
+        case (.balanceExpired(let rid), .balanceShown(let cur, _, _, _, _)) where rid == cur && !needsFirstPIN:
             state = .entering
         case (.donePressed, .balanceShown), (.donePressed, .balanceFailed), (.backPressed, .balanceFailed):
             state = .entering

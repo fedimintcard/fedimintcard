@@ -1,5 +1,7 @@
 # Handoff: cardkit (P1a) and applet PIN (P1b)
 
+**4.1 handoff.** Give the closed, empty card directly to its holder. The first person to activate it at a paired POS chooses its PIN. If a new card already has a PIN when the holder first presents it, stop before payment and return it to the issuer. Existing 4.0 cards keep their PIN and balance. [Holder activation](TOPUP.md)
+
 Written 2026-10-27; updated 2026-10-28 after the work was committed and merged. Repo
 `fedimintcard/fedimintcard`, `main` at `3b274a3` — **merged** (PR #14), CI green,
 tree clean.

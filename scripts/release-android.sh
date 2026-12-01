@@ -73,7 +73,11 @@ build() { # name dir gradlefile bundle-path
   local name=$1 dir=$2 gfile=$3 aab=$4
   read -r vname vcode < <(version_of "$gfile" | awk '{print $2, $1}')
   (cd "$dir" && ./gradlew -q bundleRelease)
-  if [[ $name == pos ]]; then pos_core_in "$dir/$aab"; fi
+  if [[ $name == pos ]]; then
+    pos_core_in "$dir/$aab"
+  else
+    python3 "$ROOT/apps/provisioner/scripts/verify-packaged-issuers.py" "$dir/$aab"
+  fi
   cp "$dir/$aab" "$out/$name-$vname-$vcode.aab"
   echo "$out/$name-$vname-$vcode.aab"
 }

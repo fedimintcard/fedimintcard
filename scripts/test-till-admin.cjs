@@ -23,6 +23,8 @@ const qr = { text: 'disposable-example', qr_svg: '<svg xmlns="http://www.w3.org/
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
     const amounts = [], pairingPayloads = [], manualPayments = [], settingsPatches = [], unconfirmedRequests = [];
+    const fediRecipient = {recipient_id:'@shop:pilot.test',room_id:'!events:pilot.test',recipient_fingerprint:'ab'.repeat(32)};
+    let fedi = {revision:0,schedule:null,pending:null};
     let version = 1700000000000;
     let joinRequests = 0, statusAfterJoin = 0;
     let joined = false, destination = null, proposed = null, records = [], interrupted = true;
@@ -53,9 +55,17 @@ const qr = { text: 'disposable-example', qr_svg: '<svg xmlns="http://www.w3.org/
         return send({ ok: false, error: 'setup_changed', detail: 'Refresh to see federation setup.' }, 409);
       }
       if (p === '/admin/payout') return send({
-        settings, destination, pending_destination: proposed, recent: records, blocked,
+        settings, destination, fedi, pending_destination: proposed, recent: records, blocked,
         funds: available ? { before_withdrawal_fees_sat: 90000, available_sat: 89500, obligations_sat: 0, reserve_sat: 10000, lightning_blocked: lightningBlocked } : null,
       });
+      if (p === '/admin/payout/fedi') {
+        if (req.method() === 'GET') return send({federation_id:'abcdef0123456789'.repeat(4),recipient:fediRecipient,revision:fedi.revision});
+        if (req.method() === 'PUT') {
+          assert.deepEqual(d.recipient,fediRecipient); assert.equal(d.trigger,'interval');assert.equal(d.interval_minutes,60);assert.equal(d.revision,fedi.revision);
+          fedi = {...fedi, schedule:d,revision:fedi.revision+1}; return send(fedi);
+        }
+        assert.equal(req.method(),'DELETE');fedi = {...fedi,schedule:null,revision:fedi.revision+1};return send(fedi);
+      }
       if (p === '/admin/sales') return send({ sales: [{ id: 1, ts_unix_ms: 1795567336000, price_msat: 4000000 }] });
       if (p === '/admin/pair') { pairingPayloads.push(d); return send(qr); }
       if (p === '/admin/claim') { assert.equal(d.name, 'Test counter'); return send(qr); }
@@ -126,7 +136,7 @@ const qr = { text: 'disposable-example', qr_svg: '<svg xmlns="http://www.w3.org/
     assert.ok(await page.evaluate(() => [...document.fonts].some((font) => font.family === 'Figtree' && font.status === 'loaded')));
     await page.getByLabel('Till admin password').fill('wrong'); await submit('auth'); await see('Check your till admin password.');
     await page.getByLabel('Till admin password').fill('test-only-review'); await submit('auth');
-    await see('This till receives sales in this federation. Use Card 4.0 cards and a 4.0 registry.');
+    await see('This wallet receives sales in this federation. Use Card 4.0 or 4.1 cards with a 4.1 registry.');
     await page.getByLabel('Federation invite').fill('local-test-invite'); await submit('join'); await click('agree');
     await see('Joining federation…');
     assert.equal(await byId('setup').isVisible(), false);
@@ -138,6 +148,14 @@ const qr = { text: 'disposable-example', qr_svg: '<svg xmlns="http://www.w3.org/
     await see('100,000 sats');
     assert.equal(joinRequests, 1);
     await byId('sales').getByText('Sale 1', { exact: false }).waitFor();
+    await tab('Payouts').click();await byId('fediDetails').locator('summary').click();
+    await byId('fediSchedule').locator('select').selectOption('interval');
+    assert.equal(await byId('fediThreshold').isVisible(),false);
+    await byId('fediInterval').locator('input').fill('60');await submit('fediSchedule');
+    await see('Enable automatic Fedi payouts?');assert.ok((await byId('dialogInfo').textContent()).includes(fediRecipient.recipient_fingerprint));
+    assert.equal(fedi.schedule,null);await click('agree');await byId('pauseFedi').waitFor();
+    assert.equal(fedi.schedule.interval_minutes,60);await click('pauseFedi');await see('Pause Fedi payouts?');await click('agree');
+    await byId('pauseFedi').waitFor({state:'hidden'});assert.equal(fedi.schedule,null);await tab('Overview').click();
     assert.equal(await tab('Overview').getAttribute('aria-selected'), 'true');
     assert.equal(await byId('withdraw').isVisible(), false);
     await tab('Overview').focus(); await page.keyboard.press('ArrowRight');

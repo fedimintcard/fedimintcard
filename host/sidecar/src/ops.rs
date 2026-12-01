@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use fedimint_card_host_card::{Card, SW_NO_SPACE, SlotState, is_change_slot, status_word};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -129,7 +129,7 @@ pub struct SpareReport {
 }
 
 /// `--ops-url` and `--ops-token`. The token is a till token (`till_…`) and is never printed.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpsConfig {
     pub url: String,
     pub token: String,
@@ -169,6 +169,10 @@ impl std::error::Error for OpsError {}
 /// The card's state as `GET /cards/:short_id/state` answers it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteState {
+    #[serde(default)]
+    pub holder_pin_required: Option<bool>,
+    #[serde(default)]
+    pub attest_key: Option<String>,
     #[serde(default)]
     pub federation_id: Option<String>,
     #[serde(default)]
@@ -330,6 +334,9 @@ pub struct OpsClient {
 }
 
 impl OpsClient {
+    pub(crate) fn config(&self) -> OpsConfig {
+        OpsConfig { url: self.url.clone(), token: self.token.clone() }
+    }
     pub fn new(cfg: &OpsConfig) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(OPS_TIMEOUT).build().context("building the ops HTTP client")?;
         Ok(Self { registered_v2: Default::default(), http, url: cfg.url.trim_end_matches('/').to_owned(), token: cfg.token.clone() })
@@ -346,7 +353,20 @@ impl OpsClient {
     }
 
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value, OpsError> {
+        self.call_for_card(method, path, body, None).await
+    }
+
+    async fn call_for_card(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        identity: Option<(&'static str, &str)>,
+    ) -> Result<Value, OpsError> {
         let mut req = self.http.request(method, format!("{}{path}", self.url));
+        if let Some((name, value)) = identity {
+            req = req.header(name, value);
+        }
         if !self.token.is_empty() {
             req = req.bearer_auth(&self.token);
         }
@@ -389,7 +409,10 @@ impl OpsClient {
 
     /// `POST /cards/:id/outcome`: the new version and, when accepted, the notes the registry signed.
     pub async fn outcome(&self, short_id: &str, body: &Value) -> Result<OutcomeAnswer, OpsError> {
-        OutcomeAnswer::of(&self.call(reqwest::Method::POST, &format!("/cards/{short_id}/outcome"), Some(body)).await?)
+        // Earlier registries do not implement conditional rejections. They may continue to serve
+        // accepted outcomes, but cannot acknowledge an unconditional write on this route.
+        let route = if body["accepted"] == false { "rejection" } else { "outcome" };
+        OutcomeAnswer::of(&self.call(reqwest::Method::POST, &format!("/cards/{short_id}/{route}"), Some(body)).await?)
     }
 
     pub async fn renew_slot(&self, short_id: &str, slot: u8, body: &Value) -> Result<u64, OpsError> {
@@ -399,6 +422,10 @@ impl OpsClient {
     /// `GET /registry/cert-key` within `timeout`: whether the registry answered at all, and its
     /// certificate key (hex) when it has one. Also the till's reachability probe.
     pub async fn cert_key(&self, timeout: Duration) -> Result<Option<String>, OpsError> {
+        self.registry_identity(timeout).await.map(|(key, _)| key)
+    }
+
+    pub(crate) async fn registry_identity(&self, timeout: Duration) -> Result<(Option<String>, bool), OpsError> {
         let resp = self
             .http
             .get(format!("{}/registry/cert-key", self.url))
@@ -409,11 +436,11 @@ impl OpsClient {
         let status = resp.status().as_u16();
         let v: Value = resp.json().await.unwrap_or(Value::Null);
         match status {
-            200 => Ok(v["key"].as_str().filter(|k| k.len() == 130).map(str::to_owned)),
+            200 => Ok((v["key"].as_str().filter(|k| k.len() == 130).map(str::to_owned), v["card_identity_version"].as_u64() == Some(1))),
             // The registry itself, without a certificate key (or an older one without the route).
-            503 | 404 if v.get("reason").is_some() || v.get("ok").is_some() => Ok(None),
+            503 | 404 if v.get("reason").is_some() || v.get("ok").is_some() => Ok((None, false)),
             s if s >= 500 => Err(OpsError::Unreachable(format!("/registry/cert-key: {s}"))),
-            _ => Ok(None),
+            _ => Ok((None, false)),
         }
     }
 
@@ -484,7 +511,18 @@ impl OpsClient {
     /// `GET /cards/:id/slots` (holder): the card's free slot keys, its version and federation,
     /// with every slot from 24 up left out ([`FreeSlots::for_loads`]).
     pub async fn free_slots(&self, short_id: &str) -> Result<FreeSlots, OpsError> {
-        let v = self.call(reqwest::Method::GET, &format!("/cards/{short_id}/slots"), None).await?;
+        self.slots_for(short_id, None).await
+    }
+
+    pub(crate) async fn holder_pin(&self, short_id: &str, phase: &str, body: &Value) -> Result<Value, OpsError> {
+        self.call(reqwest::Method::POST, &format!("/cards/{short_id}/holder-pin/{phase}"), Some(body)).await
+    }
+
+    pub(crate) async fn slots_for(&self, short_id: &str, identity: Option<(&'static str, &str)>) -> Result<FreeSlots, OpsError> {
+        let v = self.call_for_card(reqwest::Method::GET, &format!("/cards/{short_id}/slots"), None, identity).await?;
+        if identity.is_some_and(|(name, _)| name == "X-Card-Identity") && v["identity_checked"].as_bool() != Some(true) {
+            return Err(OpsError::Refused(409, "the registry did not confirm the full card identity".into()));
+        }
         serde_json::from_value::<FreeSlots>(v)
             .map(FreeSlots::for_loads)
             .map_err(|e| OpsError::Unreachable(format!("the free slots did not parse: {e}")))
@@ -513,6 +551,10 @@ pub enum OfflineAnswer {
 /// `GET /cards/:id/slots` as the registry answers it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FreeSlots {
+    #[serde(default)]
+    pub holder_pin_required: Option<bool>,
+    #[serde(default)]
+    pub target_commitment: Option<String>,
     #[serde(default)]
     pub mint_version: crate::wallet::MintVersion,
     pub version: u64,
@@ -570,7 +612,15 @@ pub struct KeyedSlots {
 ///
 /// Fails without recording anything if the card refuses (`6A84`: out of memory for the slot's
 /// key) or ops does not answer; the keys stay on the card for the next tap to record.
-pub async fn key_slots(card: &mut dyn Card, client: &OpsClient, short_id: &str, slots: &[u8]) -> Result<KeyedSlots> {
+pub(crate) async fn key_slots(
+    card: &mut dyn Card,
+    client: &OpsClient,
+    trust: &fedimint_card_host_card::TrustedCard,
+    short_id: &str,
+    slots: &[u8],
+) -> Result<KeyedSlots> {
+    ensure!(card.trusted_slot_keys(), "use the till’s local reader to register a 4.0 card slot key");
+    anyhow::ensure!(short_id_of(&trust.slot0()) == short_id, "slot registration card differs from its recipient");
     let mut keys = vec![];
     for &slot in slots {
         let pk = match on_card(|| card.get_or_gen(slot)) {
@@ -585,6 +635,8 @@ pub async fn key_slots(card: &mut dyn Card, client: &OpsClient, short_id: &str, 
     if keys.is_empty() {
         bail!("no slot to key");
     }
+    let operation = serde_json::to_vec(&("register-slots", short_id, &keys))?;
+    on_card(|| trust.prove_presence(card, &operation))?;
     let answer = client.slot_keys(short_id, &keys).await.context("recording the card's new slot keys in ops")?;
     Ok(KeyedSlots { keys, answer })
 }
@@ -614,6 +666,7 @@ impl FederationReport {
 /// The card a job is working on, and the version of its state this till last saw.
 #[derive(Clone)]
 pub struct OpsLink {
+    pub(crate) attached_identity: Option<String>,
     pub client: OpsClient,
     pub short_id: String,
     pub version: u64,
@@ -750,10 +803,14 @@ impl Ops {
     /// load it from ops. Returns the store `cw` had, for [`finish`](Self::finish); on an error
     /// `cw` is left as it was.
     pub async fn attach(&self, cw: &mut CardWallet) -> Result<StateStore> {
-        let pk = on_card(|| cw.card.get_pub(0)).context("reading the card's slot 0 key")?;
-        let base = self.attach_id(cw, &short_id_of(&pk)).await?;
-        // A 4.x card that fails under the kept certificate key: the registry may have rotated it.
+        cw.require_current_card()?;
+        cw.cert_checked = false;
         self.check_cert_key(cw).await;
+        let trust = cw.trusted_card()?;
+        let pk = trust.slot0();
+        let id = short_id_of(&pk);
+        on_card(|| trust.prove_presence(cw.card.as_mut(), b"till-attach"))?;
+        let base = self.attach_matching(cw, &id, Some(&trust.identity())).await?;
         // Live notes the registry has not signed yet (its key was off, or its signing failed):
         // asked for again now, so this tap can write them to the card.
         let asked = cw.ops_ask_reg_sigs().await;
@@ -889,10 +946,15 @@ impl Ops {
 
     /// [`attach`](Self::attach) for a card named by its short id, without reading the card.
     pub async fn attach_id(&self, cw: &mut CardWallet, short_id: &str) -> Result<StateStore> {
+        self.attach_matching(cw, short_id, None).await
+    }
+
+    pub(crate) async fn attach_matching(&self, cw: &mut CardWallet, short_id: &str, expected_key: Option<&str>) -> Result<StateStore> {
         self.confirm_mint(&cw.wallet).await?;
         let card = StateStore::open(self.card_path(short_id))?;
         let base = std::mem::replace(&mut cw.store, card);
         cw.ops = Some(OpsLink {
+            attached_identity: expected_key.map(str::to_owned),
             client: self.client.clone(),
             short_id: short_id.to_owned(),
             version: 0,
@@ -904,7 +966,7 @@ impl Ops {
             cert_key: self.kept_cert_key().await,
             dead_change: vec![],
         });
-        match cw.ops_load().await {
+        match cw.ops_load(expected_key).await {
             Ok(()) => Ok(base),
             Err(e) => {
                 cw.ops = None;
@@ -950,6 +1012,13 @@ impl Ops {
             })
             .collect()
     }
+}
+
+/// Older APIs share status 404 for a missing charge, card and service. Only the charge-specific
+/// reply can finish an unsigned intent. A signed or submitted local claim remains recoverable.
+fn missing_unsigned_intent(reason: &str, short_id: &str, txid: &str, pending: Option<&PendingTx>) -> bool {
+    reason == format!("no charge {txid} on card {short_id}")
+        && pending.is_none_or(|p| !p.submitted && !p.accepted && !p.ops_unconfirmed && !p.federation_rejected && p.tx_hex.is_none())
 }
 
 /// What a delivery attempt of one outbox entry came to.
@@ -1292,13 +1361,41 @@ impl CardWallet {
 
     /// Deliver what this till owes ops, then replace the card side of the local file with what
     /// ops holds. Fails if ops cannot be reached: a stale copy is never charged against.
-    pub async fn ops_load(&mut self) -> Result<()> {
+    async fn ops_load(&mut self, expected_key: Option<&str>) -> Result<()> {
+        let check = |remote: &RemoteState| -> Result<()> {
+            if let Some(key) = expected_key {
+                ensure!(
+                    remote
+                        .slots
+                        .iter()
+                        .find(|s| s.slot == 0)
+                        .zip(remote.attest_key.as_deref())
+                        .is_some_and(|(s, a)| format!("{}/{}", s.pubkey, a) == key),
+                    "the certified card differs from the registry's full slot-zero identity"
+                );
+            }
+            Ok(())
+        };
         let mut remote = self.ops_fetch().await?;
+        check(&remote)?;
+        // Only the live certified card attachment can offer first activation. Keep lookup and
+        // identity validation on the same registry read that ordinary balances and sales use.
+        if expected_key.is_some() && on_card(|| self.card.applet_version())? == fedimint_card_host_card::AppletVersion::V4_1 {
+            let st = on_card(|| self.card.get_state())?;
+            match remote.holder_pin_required {
+                Some(false) if st.pin_set => {}
+                Some(true) if st.states.iter().all(|s| matches!(s, SlotState::Empty | SlotState::Keyed)) => {
+                    return Err(crate::till::holder_pin::Unclaimed(self.ops.as_ref().unwrap().short_id.clone()).into());
+                }
+                _ => bail!("check this card's holder-PIN registration in Setup"),
+            }
+        }
         // Publish a committed issue before replacing the local note list from the registry.
         self.finish_issue_submission().await?;
         if !self.store.state.ops_outbox.is_empty() {
             self.ops_push().await?;
             remote = self.ops_fetch().await?;
+            check(&remote)?;
         }
         let cert_key = self.ops.as_ref().and_then(|l| l.cert_key.clone());
         merge_checked(&mut self.store.state, &remote, cert_key.as_deref());
@@ -1353,7 +1450,18 @@ impl CardWallet {
                     Ok(a) => Ok(self.take_reg_sigs(a)),
                     // No such charge (its intent never reached ops) or resolved otherwise by
                     // another till: ops is right, and the next load brings this file in line.
-                    Err(OpsError::Changed(m)) | Err(OpsError::UnknownCard(m)) => {
+                    Err(OpsError::UnknownCard(reason)) if !accepted => {
+                        // Legacy queued rejections carry no signed-byte observation. An ambiguous
+                        // answer leaves the entry for a later refresh of this card.
+                        let p = self.store.state.pending_txs.iter().find(|p| p.txid == *txid);
+                        if !missing_unsigned_intent(&reason, id, txid, p) {
+                            return Ok(Sent::Later);
+                        }
+                        self.ops_fetch().await.map_err(|e| OpsError::Unreachable(e.to_string()))?;
+                        return Ok(Sent::Dropped(format!("outcome of {txid}: {reason}")));
+                    }
+                    Err(OpsError::UnknownCard(_)) => return Ok(Sent::Later),
+                    Err(OpsError::Changed(m)) => {
                         return Ok(Sent::Dropped(format!("outcome of {txid}: {m}")));
                     }
                     Err(e) => Err(e),
@@ -1497,6 +1605,62 @@ impl CardWallet {
             self.store.state.notes[i].reg_sig = Some(s.reg_sig.clone());
         }
         a.version
+    }
+
+    /// Only an unsigned intent can be abandoned through the registry. Keep a submitted
+    /// claim until the federation confirms its outcome.
+    pub(crate) async fn ops_reject(&mut self, txid: &str, rejected_signed_hex: Option<&str>) -> Result<()> {
+        let Some(link) = self.ops.clone() else { return Ok(()) };
+        let unsettled =
+            |e: anyhow::Error| crate::glue::SpendFault::Undecided(format!("charge {txid} awaits registry reconciliation: {e:#}"));
+        // Once signed bytes exist a legacy registry's rejection receipt is insufficient.
+        // Keep the claim locally, even when a previous submission was refused.
+        if rejected_signed_hex.is_some() {
+            self.check_late_acceptance(txid).await?;
+            return Err(unsettled(anyhow::anyhow!("waiting for final federation settlement")).into());
+        }
+        let body = json!({"txid": txid, "accepted": false, "observed_signed_hex": null});
+        match link.client.outcome(&link.short_id, &body).await {
+            Ok(answer) => {
+                self.ops.as_mut().expect("attached registry").version = answer.version;
+                Ok(())
+            }
+            Err(OpsError::UnknownCard(reason))
+                if missing_unsigned_intent(&reason, &link.short_id, txid, self.store.state.pending_txs.iter().find(|p| p.txid == txid)) =>
+            {
+                let current = self.ops_fetch().await.map_err(unsettled)?;
+                if current.open_txs.iter().any(|o| o.txid == txid) {
+                    return Err(unsettled(anyhow::anyhow!("charge is still open")).into());
+                }
+                Ok(())
+            }
+            Err(OpsError::Changed(_)) => {
+                let remote = self.ops_fetch().await.map_err(unsettled)?;
+                merge_checked(&mut self.store.state, &remote, link.cert_key.as_deref());
+                self.store.save()?;
+                if !remote.open_txs.iter().any(|o| o.txid == txid) {
+                    self.check_late_acceptance(txid).await?;
+                }
+                Err(crate::glue::SpendFault::Undecided(format!("charge {txid} changed; reconcile its current transaction")).into())
+            }
+            Err(e) => Err(crate::glue::SpendFault::Undecided(format!("awaiting the registry outcome for charge {txid}: {e}")).into()),
+        }
+    }
+
+    async fn check_late_acceptance(&mut self, txid: &str) -> Result<()> {
+        let id = txid.parse::<fedimint_core::TransactionId>()?;
+        if tokio::time::timeout(STRAND_CHECK_TIMEOUT, self.wallet.client.api().await_transaction(id))
+            .await
+            .is_ok_and(|confirmed| confirmed == id)
+            && let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == txid)
+        {
+            p.accepted = true;
+            p.federation_rejected = false;
+            p.submitted = true;
+            p.ops_unconfirmed = false;
+            self.store.save()?;
+        }
+        Ok(())
     }
 
     /// Queue `w`, replacing an earlier entry for the same transaction or slot.
@@ -1667,7 +1831,12 @@ impl CardWallet {
     /// take the keys into the link and the card's file.
     async fn ops_key_unkeyed(&mut self, want: &[u8]) -> Result<()> {
         let link = self.ops.clone().context("no ops link")?;
-        let keyed = key_slots(self.card.as_mut(), &link.client, &link.short_id, want).await?;
+        let trust = self.trusted_card()?;
+        anyhow::ensure!(
+            self.store.state.slot_pubkey(0) == Some(trust.slot0().to_string().as_str()),
+            "slot registration card differs from its registry identity"
+        );
+        let keyed = key_slots(self.card.as_mut(), &link.client, &trust, &link.short_id, want).await?;
         let l = self.ops.as_mut().expect("set");
         l.version = keyed.answer.version;
         l.unkeyed = keyed.answer.unkeyed_slots.clone();
@@ -1838,7 +2007,10 @@ pub fn merge_checked(st: &mut CardState, remote: &RemoteState, cert_key: Option<
         match st.pending_txs.iter_mut().find(|p| p.txid == o.txid) {
             Some(p) => {
                 // Ops has the signed bytes, so anyone may have sent them: never abandon it.
-                if let (false, Some(signed)) = (p.submitted, &o.signed_hex) {
+                if let Some(signed) = &o.signed_hex {
+                    if p.tx_hex.as_deref() != Some(signed) {
+                        p.federation_rejected = false;
+                    }
                     p.submitted = true;
                     p.ops_unconfirmed = false;
                     p.tx_hex = Some(signed.clone());
@@ -1918,6 +2090,8 @@ mod tests {
 
     fn remote(notes: Vec<RemoteNote>, open: Vec<RemoteTx>) -> RemoteState {
         RemoteState {
+            holder_pin_required: None,
+            attest_key: None,
             federation_id: None,
             mint_version: Default::default(),
             version: 3,
@@ -2113,6 +2287,59 @@ mod tests {
         // Any G1 point encodes like a note's signature does.
         let sig = tbs::Signature(tbs::Message::from_bytes(b"note").0);
         assert_eq!(sig.consensus_encode_to_hex().len(), 96);
+    }
+
+    #[test]
+    fn only_a_missing_unsigned_intent_can_be_discarded_on_not_found() {
+        let fresh = PendingTx { txid: "t".into(), ..Default::default() };
+        let missing = "no charge t on card c";
+        assert!(missing_unsigned_intent(missing, "c", "t", Some(&fresh)));
+        assert!(!missing_unsigned_intent("no such card", "c", "t", Some(&fresh)));
+        assert!(!missing_unsigned_intent(missing, "other", "t", Some(&fresh)));
+        for pending in [
+            PendingTx { tx_hex: Some("aa".into()), ..fresh.clone() },
+            PendingTx { ops_unconfirmed: true, ..fresh.clone() },
+            PendingTx { submitted: true, ..fresh.clone() },
+            PendingTx { accepted: true, ..fresh },
+        ] {
+            assert!(!missing_unsigned_intent(missing, "c", "t", Some(&pending)));
+        }
+    }
+
+    #[test]
+    fn repeated_registry_refresh_keeps_the_merchant_claim_and_matches_saved_evidence_to_bytes() {
+        let mut st: CardState = serde_json::from_value(json!({
+            "pending_txs": [{"txid":"t", "tx_hex":"aa", "submitted":true, "client_ref":"our-sale"}],
+            "host_pending": [{"group":"t", "amount_msat":128, "secret_key":"local", "blinding_key":"local", "kind":"till"}],
+            "ops_outbox": [
+                {"kind":"outcome", "txid":"t", "accepted":false, "change":[]},
+                {"kind":"load", "txid":"another", "client_ref":"other", "notes":[]}
+            ]
+        }))
+        .unwrap();
+        assert!(!st.pending_txs[0].federation_rejected);
+        assert_eq!(st.pending_txs[0].received_msat, None);
+        st.pending_txs[0].federation_rejected = true;
+        let held = st.host_pending.clone();
+        let queue = st.ops_outbox.clone();
+        for (hex, keep_rejection) in [("aa", true), ("aa", true), ("bb", false), ("bb", false)] {
+            let open = RemoteTx {
+                txid: "t".into(),
+                till_id: 2,
+                client_ref: "remote".into(),
+                signed_hex: Some(hex.into()),
+                inputs: vec!["02".into()],
+            };
+            merge(&mut st, &remote(vec![], vec![open]));
+            assert_eq!(st.pending_txs.len(), 1);
+            let p = &st.pending_txs[0];
+            assert_eq!(p.client_ref.as_deref(), Some("our-sale"));
+            assert_eq!(p.tx_hex.as_deref(), Some(hex));
+            assert_eq!(p.federation_rejected, keep_rejection);
+            assert!(p.submitted && !p.accepted);
+            assert_eq!(st.host_pending, held);
+            assert_eq!(st.ops_outbox, queue);
+        }
     }
 
     #[test]

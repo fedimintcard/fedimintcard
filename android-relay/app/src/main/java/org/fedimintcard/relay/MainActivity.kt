@@ -1,10 +1,8 @@
 package org.fedimintcard.relay
 
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.util.Log
-import android.net.wifi.WifiManager
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.TagLostException
@@ -19,9 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-class MainActivity : Activity(), NfcAdapter.ReaderCallback {
+class MainActivity : Activity() {
     private val isoDep = AtomicReference<IsoDep?>(null)
-    private var server: ApduServer? = null
+    private val sessions = CardSessions()
+    private var readerGeneration = 0L
     private lateinit var status: TextView
     private lateinit var last: TextView
     private lateinit var info: TextView
@@ -67,15 +66,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         nfc = NfcAdapter.getDefaultAdapter(this)
         if (nfc == null) status.text = "no NFC"
         else if (nfc?.isEnabled == false) last.text = "NFC is switched off"
-        try {
-            // While the phone's core drives the card, the USB relay has no card to offer anyone else.
-            server = ApduServer(PORT, { if (offline.localCharging) null else isoDep.get()?.takeIf { it.isConnected }?.let { d -> cardOf(d) } }) { ev ->
-                runOnUiThread { last.text = ev }
-            }.also { it.start() }
-        } catch (e: Exception) {
-            last.text = "server failed: ${e.message}"
-        }
-        info.text = "port $PORT\nWi-Fi IP: ${wifiIp()}"
+        info.text = "Hold the card near the phone during a payment or balance check."
     }
 
     override fun onResume() {
@@ -83,8 +74,9 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         handler.post(poll)
         resumed = true
         if (flow.unresolvedRef != null && !flow.unresolvedHeld) scheduleSalesPoll()
+        val generation = ++readerGeneration
         nfc?.enableReaderMode(
-            this, this,
+            this, { tag -> connectTag(tag, generation) },
             NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
                 NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK or NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS,
             null,
@@ -93,6 +85,8 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
     override fun onPause() {
         resumed = false; salesGen.cancel(); handler.removeCallbacks(poll)
+        ++readerGeneration
+        releaseCard()
         nfc?.disableReaderMode(this)
         super.onPause()
     }
@@ -107,76 +101,77 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         ui.destroy()
         handler.removeCallbacksAndMessages(null)
         cardListener = null
-        server?.stop()
         isoDep.getAndSet(null)?.let { try { it.close() } catch (_: Exception) {} }
         super.onDestroy()
     }
 
-    override fun onTagDiscovered(tag: Tag) {
+    private fun connectTag(tag: Tag, generation: Long) {
         val d = IsoDep.get(tag) ?: return
         try {
             d.connect()
             d.timeout = 5000
-            isoDep.getAndSet(d)?.let { try { it.close() } catch (_: Exception) {} }
-            runOnUiThread { status.text = "card present"; cardListener?.invoke(true) }
-            // Poll for removal so the status returns to "no card".
-            Thread {
-                while (isoDep.get() === d) {
-                    try {
-                        if (!d.isConnected) throw TagLostException()
-                        Thread.sleep(300)
-                    } catch (e: Exception) {
-                        tagGone(d)
-                    }
-                }
-            }.start()
-        } catch (e: TagLostException) {
-            tagGone(d)
         } catch (e: Exception) {
-            runOnUiThread { last.text = "connect failed: ${e.message}" }
+            runCatching { d.close() }
+            return
         }
+        runOnUiThread {
+            if (!resumed || readerGeneration != generation) {
+                runCatching { d.close() }
+                return@runOnUiThread
+            }
+            if (isoDep.get() != null) releaseCard()
+            isoDep.set(d)
+            status.text = "card present"
+            cardListener?.invoke(true)
+            Thread {
+                while (isoDep.get() === d && tagStillConnected { d.isConnected }) Thread.sleep(300)
+                tagGone(d)
+            }.start()
+        }
+    }
+
+    /** Closing IsoDep also cancels an in-flight transceive on the previous connection. */
+    private fun releaseCard() {
+        sessions.revoke()
+        val d = isoDep.getAndSet(null) ?: return
+        runCatching { d.close() }
+        status.text = "no card"
+        cardListener?.invoke(false)
     }
 
     /** The held card, answering APDUs; a lost tag is reported once and rethrown. */
     private fun cardOf(d: IsoDep) = CardLink { a ->
-        try { d.transceive(a) } catch (e: TagLostException) { tagGone(d); throw e }
+        try { d.transceive(a) } catch (e: TagLostException) { tagGone(d); throw e } catch (e: SecurityException) {
+            tagGone(d)
+            throw TagLostException("Card connection expired").apply { initCause(e) }
+        }
     }
 
     private fun tagGone(d: IsoDep) {
-        val lost = isoDep.compareAndSet(d, null)
-        if (lost) activeLink?.cardLost()
-        runOnUiThread { status.text = "no card"; if (lost) cardListener?.invoke(false) }
+        runOnUiThread { if (isoDep.get() === d) releaseCard() }
     }
 
-    /** The card on the phone now, or one that has left (every APDU fails). */
-    private fun currentCard(): CardLink = isoDep.get()?.let { cardOf(it) } ?: CardLink { throw TagLostException() }
-
-    /** The link of the job in flight, if it runs over one. */
-    @Volatile private var activeLink: TillLink? = null
-
-    /**
-     * Runs a card job. Paired: opens a card link answered from the card on the phone now, runs
-     * [job] with its id (the till uses only that link as the card), and closes it. Unpaired: runs
-     * [job] with null, and the till reaches the card through the USB relay as before. A link that
-     * cannot be opened is [unreachable] (nothing was sent), told whether the failure lets a charge
-     * go on the phone ([linkFailureFallsBack]).
-     */
-    private fun <T> withCard(job: (String?) -> T, unreachable: (fallsBack: Boolean) -> T): T {
-        val p = settings.pairing ?: return job(null)
+    /** Acquire on the UI thread when the cashier's action is accepted, before launching work. */
+    private fun cardSession(): CardSessions.Session? {
+        if (!resumed) return null
         val d = isoDep.get()
-        val card = if (d != null) cardOf(d) else CardLink { throw TagLostException() }
+        return sessions.begin(if (d == null) CardLink { throw TagLostException() } else cardOf(d))
+    }
+
+    private fun <T> withCard(card: CardSessions.Session?, job: (TillClient, String) -> T, unreachable: (fallsBack: Boolean) -> T): T {
+        if (card?.current != true) return unreachable(false)
+        val p = settings.pairing ?: return unreachable(false)
         val link = try {
-            TillLink.open(settings.baseUrl, p.token, card)
+            TillLink.open(p.url, p.token, card)
         } catch (e: Exception) {
             Log.w(TAG, "card link failed: ${e.javaClass.simpleName}")
             return unreachable(linkFailureFallsBack(e))
         }
-        activeLink = link
-        if (isoDep.get() !== d || d == null) link.cardLost()
         try {
-            return job(link.id)
+            card.reportLossTo { Thread { runCatching { link.cardLost() } }.start() }
+            if (!card.current) return unreachable(false)
+            return job(TillClient({ p.url }, UrlConnectionTransport(), { p.token }), link.id)
         } finally {
-            activeLink = null
             link.close()
         }
     }
@@ -201,7 +196,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     {
                         confirmPending(UNPAIR_TITLE, "Unpair") {
                             settings.pairing = null; tillChanged()
-                            Toast.makeText(this, "Unpaired: using USB", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Till unpaired", Toast.LENGTH_SHORT).show()
                         }
                     },
                     { txid, done ->
@@ -235,6 +230,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
      * till shows (as on iOS).
      */
     private fun tillChanged() {
+        releaseCard()
         ui.setStatus(null)
         failures = 0
         pollNow()
@@ -273,19 +269,24 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         ui.setPad(pad)
     }
 
+    private fun cardWorker(work: (CardSessions.Session?) -> Unit) {
+        val session = cardSession()
+        Thread { try { work(session) } finally { session?.close() } }.start()
+    }
+
     /** The keypad shows the top-up amount while one is typed or its invoice is made. */
     private fun padFor(s: PosState) = if (s is PosState.TopUpEntering || s is PosState.TopUpCreating) flow.topUpPad else flow.pad
 
     /** PIN digits go to the pad only while the PIN screen shows; nothing about them is logged. */
     private fun onPinKey(k: Int?) {
-        if (flow.state !is PosState.EnteringPin) return
+        if (flow.state !is PosState.EnteringPin && flow.state !is PosState.HolderEntry) return
         when (k) { null -> flow.pinPad.backspace(); -1 -> flow.pinPad.clear(); else -> flow.pinPad.press(k) }
         ui.setPinPad(flow.pinPad)
     }
 
     /** No screenshots, recents thumbnail or screen cast of the PIN screen. */
     private fun secureFor(s: PosState) {
-        if (s is PosState.EnteringPin) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (s is PosState.EnteringPin || s is PosState.HolderEntry) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
@@ -293,7 +294,10 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         val before = flow.state
         val refBefore = flow.unresolvedRef
         val effects = flow.dispatch(e)
+        if (e === PosEvent.CancelPressed && before is PosState.BalanceReading) releaseCard()
         val now = flow.state
+        if (now === PosState.HolderWaiting && before is PosState.HolderEntry) releaseCard()
+        if (before is PosState.HolderWriting && now === PosState.Entering) releaseCard()
         ui.setPinPad(flow.pinPad)
         secureFor(now)
         ui.render(now)
@@ -309,35 +313,47 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         else if (refNow != refBefore) scheduleSalesPoll()
         if (now is PosState.Receipt || now is PosState.TopUpLoaded) pollNow()
         // The waiting top-up arriving changes the state, not the read: the countdown keeps going.
-        if (now is PosState.BalanceShown && (before !is PosState.BalanceShown || before.readId != now.readId)) startBalanceCountdown(now.readId)
+        if (now is PosState.BalanceShown && !now.needsFirstPIN && (before !is PosState.BalanceShown || before.readId != now.readId)) startBalanceCountdown(now.readId)
         if (now is PosState.TopUpInvoice && (before !is PosState.TopUpInvoice || before.topUp.topupId != now.topUp.topupId)) watchInvoice(now.topUp)
         for (fx in effects) when (fx) {
             // The till first, unless the phone holds the sale; on the phone when the link cannot
             // open and nothing was ever posted for the sale (OfflineTill.runCharge). Wipes fx.pin.
-            is PosEffect.StartCharge -> Thread {
+            is PosEffect.StartCharge -> cardWorker { card ->
                 offline.onHolding = { left -> runOnUiThread { ui.setHolding(left) } }
-                val r = offline.runCharge(fx.priceMsat, fx.clientRef, fx.pin, ::currentCard) { sent ->
-                    withCard(
-                        { link -> sent(); client.charge(fx.priceMsat, fx.clientRef, fx.pin, link) },
+                val r = offline.runCharge(fx.priceMsat, fx.clientRef, fx.pin, { card ?: throw TagLostException() }) { sent ->
+                    withCard(card,
+                        { paired, link -> sent(); paired.charge(fx.priceMsat, fx.clientRef, fx.pin, link) },
                         { fallsBack -> if (fallsBack) null else ChargeResult.Failed(TillError.Unreachable) },
                     )
                 }
                 val counts = offline.counts()
                 runOnUiThread { ui.setPhone(counts); dispatch(PosEvent.ChargeDone(fx.chargeId, r)) }
-            }.start()
+            }
+            is PosEffect.SetHolderPIN -> cardWorker { card ->
+                val result = try {
+                    withCard(card, { paired, link -> paired.holderPIN(fx.binding, fx.old, fx.new, link) }, { HolderPINReply.Uncertain })
+                } finally {
+                    fx.old?.wipe()
+                    fx.new.wipe()
+                }
+                runOnUiThread { dispatch(PosEvent.HolderResult(fx.job, result)) }
+            }
             is PosEffect.StartBalanceRead -> readCardBalance(fx.readId)
-            is PosEffect.CreateTopUp -> Thread {
-                val r = client.createTopUp(fx.amountMsat, fx.clientRef, fx.shortId)
-                runOnUiThread { dispatch(PosEvent.TopUpCreated(fx.createId, r)) }
-            }.start()
+            is PosEffect.CreateTopUp -> {
+                val scope = flow.holder
+                Thread {
+                    val r = client.createTopUp(fx.amountMsat, fx.clientRef, fx.shortId, scope)
+                    runOnUiThread { dispatch(PosEvent.TopUpCreated(fx.createId, r)) }
+                }.start()
+            }
             is PosEffect.FetchWaiting -> Thread {
                 val r = client.waitingTopUps(fx.shortId)
                 runOnUiThread { dispatch(PosEvent.WaitingFetched(fx.readId, r)) }
             }.start()
-            is PosEffect.LoadTopUp -> Thread {
-                val r = withCard({ link -> client.loadTopUp(fx.topupId, link) }, { TopUpReply.Failed(TillError.Unreachable) }) // never offline
+            is PosEffect.LoadTopUp -> cardWorker { card ->
+                val r = withCard(card, { paired, link -> paired.loadTopUp(fx.topupId, link) }, { TopUpReply.Failed(TillError.Unreachable) }) // never offline
                 runOnUiThread { dispatch(PosEvent.TopUpLoadDone(fx.loadId, r)) }
-            }.start()
+            }
         }
     }
 
@@ -431,10 +447,10 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
      * refused with "busy" rather than interleaved.
      */
     private fun readCardBalance(readId: Int) {
-        Thread {
-            val r = withCard({ link -> client.cardBalance(link) }, { BalanceResult.Failed(TillError.Unreachable) }) // never offline
+        cardWorker { card ->
+            val r = withCard(card, { paired, link -> paired.cardBalance(link) }, { BalanceResult.Failed(TillError.Unreachable) }) // never offline
             runOnUiThread { dispatch(PosEvent.BalanceDone(readId, r)) }
-        }.start()
+        }
     }
 
     private fun pollNow() {
@@ -455,7 +471,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                     // A paired phone brings its own card link on every job (withCard), so the
                     // till's probe of a fixed relay says nothing about it: on a StartOS till there
                     // is no such relay, and the probe always fails.
-                    ui.setHealth(tillOk = true, relayOk = settings.pairing != null || r.value.cardRelayOk)
+                    ui.setHealth(tillOk = true, relayOk = settings.pairing != null)
                     afterPoll(mark)
                 } else if (++failures >= 2) ui.setHealth(tillOk = false, relayOk = false)
             }
@@ -500,16 +516,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         else if (flow.state == PosState.Entering) Toast.makeText(this, "Use the app controls", Toast.LENGTH_SHORT).show()
     }
 
-    @Suppress("DEPRECATION")
-    private fun wifiIp(): String {
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return "unknown"
-        val ip = wm.connectionInfo?.ipAddress ?: 0
-        if (ip == 0) return "not connected"
-        return "${ip and 0xFF}.${ip shr 8 and 0xFF}.${ip shr 16 and 0xFF}.${ip shr 24 and 0xFF}"
-    }
-
     companion object {
-        const val PORT = 9876
         const val SCAN_REQUEST = 7
         const val TAG = "Pos"
         const val INVOICE_POLL_MS = 1_500L

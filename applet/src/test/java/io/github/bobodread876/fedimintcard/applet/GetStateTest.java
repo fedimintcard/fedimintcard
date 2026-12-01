@@ -20,7 +20,7 @@ class GetStateTest {
         byte[] st = state(c);
         assertEquals(0, st[59], "no PIN");
         assertEquals(0, st[63], "not anchored");
-        assertEquals(0, st[64], "the simulator: no chip product, no nonce key in RAM");
+        assertEquals(4, st[64], "holder-PIN capability; no chip product or nonce key in RAM");
         c.anchor();
         assertEquals(1, state(c)[63], "anchored in this selection");
         c.select();
@@ -38,10 +38,10 @@ class GetStateTest {
         // REFLECTION: the signer's two bits
         SchnorrHW s = (SchnorrHW) c.field("schnorr");
         s.chipMul = true;
-        assertEquals(1, state(c)[64]);
+        assertEquals(1, (state(c)[64] & 3));
         ChipEnginesTest.set(s, SchnorrHW.class, "keyInRam", true);
-        assertEquals(3, state(c)[64]);
+        assertEquals(3, (state(c)[64] & 3));
         s.chipMul = false;
-        assertEquals(2, state(c)[64]);
+        assertEquals(2, (state(c)[64] & 3));
     }
 }

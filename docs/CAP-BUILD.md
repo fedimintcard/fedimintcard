@@ -293,3 +293,7 @@ build gave the same load file, and `make-assets.py --check` passes. The CLEAR_ON
 are unchanged at 773 bytes. Added outside that sum: three 512-bit RSA private keys, persistent,
 built at the first ATTEST_INIT. jCardSim refuses the padded modulus, so every run on it takes the
 p*p path; which path a chip takes, its install and its free memory are for the chip day.
+
+## Holder PIN candidate (4.1)
+
+The holder PIN load file is 18,704 bytes and uses 76 LOAD commands of up to 247 bytes. Its SHA-256 is `f8e376145a76caa49363bc03d5aa7f47c196aa88aca8414ab32d860c629c5f2f`. Setup checks the load file before installation and requires SELECT to return `04 01` afterward.

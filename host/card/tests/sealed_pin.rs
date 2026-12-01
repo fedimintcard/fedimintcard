@@ -161,6 +161,16 @@ fn certified() -> (SoftCard, [u8; 65]) {
 }
 
 #[test]
+fn an_online_operation_requires_the_same_live_certified_card() {
+    let (mut card, key) = certified();
+    let trusted = trust_card(&mut card, &key).unwrap();
+    trusted.prove_presence(&mut card, b"refund").unwrap();
+    let (mut other, _) = certified();
+    let err = trusted.prove_presence(&mut other, b"refund").unwrap_err();
+    assert!(err.downcast_ref::<UntrustedCard>().is_some());
+}
+
+#[test]
 fn a_host_sets_and_verifies_a_sealed_pin_and_the_clear_form_is_refused() {
     let (mut c, key) = certified();
     let t = trust_card(&mut c, &key).unwrap();

@@ -21,3 +21,5 @@
 !host/vendor/lockable-0.1.1/**
 !host/vendor/mainline-5.4.0/**
 !host/vendor/pkarr-3.10.0/**
+!host/fedi-payout/package*.json
+!host/fedi-payout/*.cjs

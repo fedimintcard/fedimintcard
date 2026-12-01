@@ -40,8 +40,8 @@ ASSET = os.path.join(HERE, 'gp/load-file.ts')
 # The pins. None means "not pinned yet": the first run fills them in from the
 # CAP and refuses --check. They are never a guess -- run the script on a real
 # CAP and copy what it prints.
-LOAD_FILE_SIZE = 18376
-LOAD_FILE_SHA256 = '924c80828599e690f4b69ad19748e4c5dd7f38deab49e7d497928458e9c26496'
+LOAD_FILE_SIZE = 18704
+LOAD_FILE_SHA256 = 'f8e376145a76caa49363bc03d5aa7f47c196aa88aca8414ab32d860c629c5f2f'
 
 # ant-javacard's CAPFile.componentNames, in the order getCode writes them.
 # Descriptor and Debug are skipped, as getCode(false) skips them.
@@ -114,6 +114,7 @@ def render(data):
         header(),
         'export const FEDIMINT_LOAD_FILE = {\n',
         "  name: 'fedimint-card 0.1',\n",
+        '  appletMinor: 1,\n',
         '  size: %d,\n' % len(data),
         "  sha256: '%s',\n" % sha256(data),
         "  hex: '%s',\n" % data.hex().upper(),

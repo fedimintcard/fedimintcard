@@ -40,12 +40,19 @@ stand_in() { # path body: an executable script
   printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$2" >"$1"
   chmod +x "$1"
 }
+issuer_fixture() {
+  local app="$c/repo/apps/provisioner"
+  mkdir -p "$app/scripts" "$app/src"
+  cp "$repo/apps/provisioner/scripts/verify-packaged-issuers.py" "$app/scripts/"
+  cp "$repo/apps/provisioner/src/registryTrust.json" "$app/src/"
+}
 # shellcheck disable=SC2016 # the stand-ins' bodies expand their variables when they run
 new_case() { # name: a scratch tree in $c with both scripts, their project files and stand-ins
   cases=$((cases + 1))
   c=$scratch/$cases
   echo "# $1"
   mkdir -p "$c/repo/scripts" "$c/repo/ios-pos/scripts" "$c/home" "$c/keys"
+  issuer_fixture
   : >"$c/log"
   cp "$repo/scripts/release-android.sh" "$c/repo/scripts/"
   cp "$repo/ios-pos/scripts/release-ios.sh" "$c/repo/ios-pos/scripts/"
@@ -70,6 +77,10 @@ if [[ ${FEDIMINTCARD_ANDROID_UPLOAD_STORE_PASSWORD:-} == "$FAKE_PASSWORD" && ${F
 fi
 rm -rf bundle && mkdir -p bundle/base/manifest app/build/outputs/bundle/release
 echo manifest >bundle/base/manifest/AndroidManifest.xml
+if [[ -d ../src && -f ../src/registryTrust.json ]]; then
+  mkdir -p bundle/base/assets
+  cp ../src/registryTrust.json bundle/base/assets/index.android.bundle
+fi
 for abi in ${FAKE_ABIS:-}; do mkdir -p "bundle/base/lib/$abi" && echo core >"bundle/base/lib/$abi/libfedimint_card_pos_core.so"; done
 rm -f app/build/outputs/bundle/release/app-release.aab
 (cd bundle && zip -qr ../app/build/outputs/bundle/release/app-release.aab .)'
@@ -362,6 +373,7 @@ new_setup_case() { # name: a scratch git checkout in $c with the Setup script, i
   echo "# $1"
   local app=$c/repo/apps/provisioner
   mkdir -p "$app/scripts" "$app/ios" "$c/repo/tools/cardkit/gp" "$c/home" "$c/keys"
+  issuer_fixture
   : >"$c/log"
   cp "$repo/apps/provisioner/scripts/release-ios.sh" "$app/scripts/"
   cp "$repo/apps/provisioner/ios/ExportOptions.plist" "$app/ios/"
@@ -436,6 +448,9 @@ if [[ -n ${FAKE_NO_ARCHIVE:-} ]]; then exit 0; fi
 "$FAKE_ARCHIVE_TOOL" "$archive" "$FAKE_BUNDLE_ID" "$FAKE_ARCHIVE_VERSION" "$FAKE_ARCHIVE_BUILD"
 if [[ -z ${FAKE_NO_JSBUNDLE:-} ]]; then
   printf "HBC\0%s\0" "$FAKE_JSBUNDLE" >"$archive/Products/Applications/FedimintProvisioner.app/main.jsbundle"
+  if [[ -z ${FAKE_NO_ISSUER:-} ]]; then
+    cat apps/provisioner/src/registryTrust.json >>"$archive/Products/Applications/FedimintProvisioner.app/main.jsbundle"
+  fi
 fi
 if [[ -n ${FAKE_ARCHIVE_TOUCHES:-} ]]; then echo "// changed while archiving" >>"$FAKE_ARCHIVE_TOUCHES"; fi
 if [[ -n ${FAKE_ARCHIVE_COMMITS:-} ]]; then '"$fixture_commit"'; fi'
@@ -700,6 +715,7 @@ archive_refusals=(
   "no main.jsbundle|FAKE_NO_JSBUNDLE=1|the app has no main.jsbundle"
   "a bundle without the production registry|FAKE_JSBUNDLE=$(bundle_with "$origin_staging" "$load_hash")|main.jsbundle does not hold the registry origin $origin_production"
   "a bundle without the staging registry|FAKE_JSBUNDLE=$(bundle_with "$origin_production" "$load_hash")|main.jsbundle does not hold the registry origin $origin_staging"
+  "a bundle missing issuer pins|FAKE_NO_ISSUER=1|Setup bundle is missing the configured registry or issuer for https://registry.fedimintcard.org"
   "a bundle without the load file hash|FAKE_JSBUNDLE=$(bundle_with "$origin_production" "$origin_staging")|main.jsbundle does not hold the load file hash $load_short"
 )
 for entry in "${archive_refusals[@]}"; do

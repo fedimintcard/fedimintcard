@@ -58,6 +58,7 @@ enum Cmd {
 pub struct Link {
     pub id: String,
     tx: mpsc::UnboundedSender<Cmd>,
+    pub(crate) jobs: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Link {
@@ -163,7 +164,7 @@ fn parse(text: &str) -> FromPhone {
 /// Serve one link until the phone closes it, the job closes it, or it outlives [`LINK_LIFE`].
 pub async fn run(mut socket: WebSocket, links: Arc<Links>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let link = Link { id: new_id(), tx };
+    let link = Link { id: new_id(), tx, jobs: Default::default() };
     let id = link.id.clone();
     let deadline = Instant::now() + LINK_LIFE;
     let ready = json!({"type": "ready", "link": id}).to_string();

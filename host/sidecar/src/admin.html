@@ -400,10 +400,11 @@
           <h2>Join your federation</h2>
           <form id="join">
             <label>Federation invite<textarea name="invite" required rows="3" spellcheck="false"></textarea></label
-            ><small>This till receives sales in this federation. Use Card 4.0 cards and a 4.0 registry.</small><button>Join federation</button>
+            ><small>This wallet receives sales in this federation. Use Card 4.0 or 4.1 cards with a 4.1 registry.</small><button>Join federation</button>
           </form>
         </section>
         <div id="live" hidden>
+          <label id="walletChooser" hidden>Federation wallet<select id="walletChoice"></select></label>
           <div id="tabs" class="tabs" role="tablist" aria-label="Till sections">
             <button id="overviewTab" role="tab" aria-selected="true" aria-controls="overview">Overview</button>
             <button id="payoutsTab" role="tab" aria-selected="false" aria-controls="payouts" tabindex="-1">Payouts</button>
@@ -419,6 +420,10 @@
             <section>
               <h2 class="section-label">Recent sales</h2>
               <ul class="entries panel" id="sales"></ul>
+              <details><summary>Add a federation wallet</summary>
+                <form id="addWallet"><label>Federation invite<textarea name="invite" required rows="3" spellcheck="false"></textarea></label>
+                  <button>Connect wallet</button></form>
+              </details>
             </section>
           </div>
           <div id="payouts" role="tabpanel" aria-labelledby="payoutsTab" class="tab-panel" tabindex="0" hidden>
@@ -466,6 +471,21 @@
                 <ul class="entries panel" id="history"></ul>
               </section>
             </div>
+            <section id="fediPayouts" hidden>
+              <h2 class="section-label">Fedi wallet payouts</h2>
+              <div class="panel settings-panel">
+                <p id="fediStatus" aria-live="polite"></p>
+                <details id="fediDetails"><summary>Automatic payouts</summary>
+                  <form id="fediSchedule">
+                    <label>When to send<select name="trigger"><option value="threshold">When available funds reach an amount</option><option value="interval">On a schedule</option></select></label>
+                    <label id="fediThreshold">Minimum available sats<input name="threshold_sat" type="number" min="1" step="1" value="50000" required></label>
+                    <label id="fediInterval" hidden>Minutes between payouts<input name="interval_minutes" type="number" min="15" max="10080" value="1440" required></label>
+                    <button>Review recipient and schedule</button>
+                  </form>
+                </details>
+                <button type="button" id="pauseFedi" class="quiet" hidden>Pause Fedi payouts</button>
+              </div>
+            </section>
             <section>
               <h2 class="section-label">Lightning payouts</h2>
               <div class="panel settings-panel">
@@ -586,6 +606,7 @@
       }
       let auth = '',
         session = 0,
+        selectedWallet = '',
         confirmed = '',
         confirmedAt = null,
         savedSettings = null,
@@ -684,6 +705,7 @@
       function signout(event) {
         if (event?.currentTarget === el('exit') && terminalStates.has(receipt?.state)) saveWithdrawal(null);
         session++;
+        selectedWallet = '';
         auth = '';
         confirmed = '';
         confirmedAt = null;
@@ -691,9 +713,10 @@
         proposed = null;
         defaultPosUrl = null;
         selectTab(tabs[0]);
-        for (const id of ['addressDetails', 'payoutSettings', 'sweepLimits', 'connection']) el(id).open = false;
+        for (const id of ['addressDetails', 'payoutSettings', 'sweepLimits', 'connection', 'fediDetails']) el(id).open = false;
         el('reviewAddress').hidden = el('reviewWithdrawal').disabled = true;
         el('federation').removeAttribute('title');
+        el('fediPayouts').hidden = true; el('fediInterval').hidden = true; el('fediThreshold').hidden = false;
         pending = receipt = null;
         el('withdrawalRecovery').hidden = true;
         el('withdrawalOutcome').textContent = '';
@@ -702,6 +725,7 @@
         for (const f of document.forms) f.reset();
         for (const k of [
           'history',
+          'fediStatus',
           'sales',
           'health',
           'funds',
@@ -731,7 +755,7 @@
             cache: 'no-store',
             credentials: 'omit',
             redirect: 'error',
-            headers: { Authorization: 'Bearer ' + auth, ...(data ? { 'Content-Type': 'application/json' } : {}) },
+            headers: { Authorization: 'Bearer ' + auth, ...(selectedWallet ? { 'X-Fedimint-Wallet': selectedWallet } : {}), ...(data ? { 'Content-Type': 'application/json' } : {}) },
             body: data ? JSON.stringify(data) : undefined,
           });
         } catch {
@@ -843,6 +867,17 @@
           return;
         }
         if (!st.joined) return;
+        const portfolio = await api('wallets');
+        selectedWallet = st.federation_id;
+        const choices = el('walletChoice');
+        choices.replaceChildren(...portfolio.wallets.map(w => {
+          const option = new Option((w.name || 'Federation') + ' · ' + w.federation_id.slice(0, 8) + (w.available ? '' : ' · Unavailable'), w.federation_id);
+          option.disabled = !w.available;
+          return option;
+        }));
+        choices.value = selectedWallet;
+        el('walletChooser').hidden = portfolio.wallets.length < 2;
+        if (history.state?.tillWithdrawal && selectedWallet === portfolio.primary) saveWithdrawal(history.state.tillWithdrawal);
         const posUrl = st.pos_url || '';
         if (posUrl !== defaultPosUrl) {
           defaultPosUrl = posUrl;
@@ -885,6 +920,17 @@
       }
       el('withdraw').elements.kind.onchange = setAmountStep;
       function renderPayout(p) {
+        el('fediPayouts').hidden = !p.fedi;
+        if (p.fedi) {
+          const { schedule, pending, problem } = p.fedi;
+          const status = [];
+          if (schedule) status.push('Sending to ' + schedule.recipient.recipient_id + (schedule.trigger === 'threshold' ? ' when available funds reach ' + sats(schedule.threshold_sat) : ' every ' + schedule.interval_minutes + ' minutes'));
+          else status.push('Automatic Fedi payouts are off');
+          if (pending) status.push(sats(pending.amount_sat) + ' awaiting receipt from ' + pending.recipient.recipient_id);
+          if (problem) status.push(problem === 'recipient_changed' ? 'The recipient or verified device changed' : 'Waiting for payout verification');
+          el('fediStatus').textContent = status.join(' · ');
+          el('pauseFedi').hidden = !schedule;
+        }
         const s = p.settings;
         for (const k of ['mode', ...limits.map((x) => x[0])]) {
           const field = el('options').elements[k];
@@ -894,7 +940,7 @@
         el('resume').hidden = p.blocked?.error !== 'halted';
         // Reloads require a fresh sign-in. The tab keeps the original request until the
         // merchant sees its outcome and explicitly starts a different withdrawal.
-        pending = history.state?.tillWithdrawal || null;
+        pending = history.state?.tillWithdrawals?.[selectedWallet] || null;
         if (pending) {
           const match = [p.open, ...(p.recent || [])].find((r) => r?.request_id === pending.id);
           rememberReceipt(match);
@@ -987,13 +1033,31 @@
         for (const r of p.recent || [])
           entry(
             h,
-            r.kind === 'ecash' ? 'eCash' : 'Lightning',
-            r.state + ' · ' + when(r.created_at_ms),
+            r.fedi_managed ? 'Fedi wallet' : r.kind === 'ecash' ? 'eCash' : 'Lightning',
+            (r.fedi_managed ? (r.fedi_receipt ? 'Received by ' + r.fedi_receipt.recipient.recipient_id : 'Awaiting Fedi receipt') : r.state) + ' · ' + when(r.created_at_ms),
             sats(r.amount_sat),
-            r.kind === 'ecash' && r.state === 'exported' ? () => showRecord(r.id) : null,
+            r.kind === 'ecash' && !r.fedi_managed && r.state === 'exported' ? () => showRecord(r.id) : null,
           );
         if (!h.children.length) h.textContent = 'No payouts yet.';
       }
+      async function switchWallet(id) {
+        session++;
+        closeSheet();
+        selectedWallet = id;
+        confirmed = '';
+        confirmedAt = null;
+        pending = receipt = proposed = savedSettings = null;
+        el('live').hidden = true;
+        el('options').reset();
+        el('withdraw').reset();
+        await refresh();
+      }
+      el('walletChoice').onchange = () => perform(el('walletChoice'), () => switchWallet(el('walletChoice').value));
+      form('addWallet', async (d) => {
+        const added = await api('wallets', 'POST', d);
+        el('addWallet').reset();
+        await switchWallet(added.federation_id);
+      });
       form('join', (d) =>
         dialog('Join federation?', 'This federation will hold this till’s sales.', {
           label: 'Join federation',
@@ -1055,6 +1119,31 @@
       el('revokeRegister').onclick = () => dialog('Revoke register sweep access?', 'The register can no longer switch automatic sweeps. The current sweep setting stays as it is.', {
         label:'Revoke', action: async () => {await api('payout/register-pair','DELETE'); await refresh();}
       });
+      el('fediSchedule').elements.trigger.onchange = (ev) => {
+        el('fediThreshold').hidden = ev.target.value === 'interval';
+        el('fediInterval').hidden = ev.target.value === 'threshold';
+      };
+      form('fediSchedule', async (data) => {
+        const { federation_id, recipient, revision } = await api('payout/fedi');
+        if (el('federation').title !== federation_id) throw Error('Select this federation again before confirming a Fedi payout.');
+        const schedule = {federation_id, recipient, revision, trigger:data.trigger, threshold_sat:Number(data.threshold_sat), interval_minutes:Number(data.interval_minutes)};
+        const timing = schedule.trigger === 'threshold' ? 'When available funds reach ' + sats(schedule.threshold_sat) : 'Every ' + schedule.interval_minutes + ' minutes';
+        dialog('Enable automatic Fedi payouts?', timing + ', send the available eCash to ' + recipient.recipient_id + '. Keep ' + sats(savedSettings.reserve_sat) + ' in reserve, plus amounts owed to customers. Compare this recipient fingerprint before enabling.\n\n' + recipient.recipient_fingerprint, {
+          label:'Enable Fedi payouts', action:async () => {
+            if (el('federation').title !== federation_id) throw Error('The selected federation changed. Review the schedule again.');
+            await api('payout/fedi','PUT',schedule); await refresh();
+          }
+        });
+      });
+      el('pauseFedi').onclick = () => {
+        const wallet = el('federation').title;
+        dialog('Pause Fedi payouts?', 'Any eCash already sent will still be reconciled with the receiving wallet.', {
+          label:'Pause payouts', action:async () => {
+            if (el('federation').title !== wallet) throw Error('The selected federation changed. Review the schedule again.');
+            await api('payout/fedi','DELETE'); await refresh();
+          }
+        });
+      };
       form('options', (d) => {
         if (!savedSettings) throw Error('Refresh the till before changing payout settings.');
         const patch = {}, changes = [];
@@ -1158,8 +1247,11 @@
         // The session-history entry survives a reload in this tab. Only the reviewed
         // terms and idempotency key belong here, never bearer notes, tokens or passwords.
         const state = { ...history.state };
-        if (request) state.tillWithdrawal = request;
-        else delete state.tillWithdrawal;
+        const withdrawals = { ...state.tillWithdrawals };
+        if (request) withdrawals[selectedWallet] = request;
+        else delete withdrawals[selectedWallet];
+        state.tillWithdrawals = withdrawals;
+        delete state.tillWithdrawal;
         history.replaceState(state, '');
         pending = request;
       }

@@ -4,18 +4,22 @@ An experiment in NFC cards for [Fedimint](https://github.com/fedimint/fedimint) 
 
 The card holds the spend keys for its Fedimint notes. When the holder pays, the card signs the spend and the till settles it with the federation.
 
-## Card 4.0 merchant till
+## Card 4.1
 
-The till holds the merchant's wallet. Use Till admin to join a federation, pair a POS phone, review sales and pay out the proceeds. POS can also load a customer's card from one Lightning payment, even when the till starts with an empty wallet. The customer reviews the card credit, fixed top-up fee and total before choosing **Show payment QR**. [Top-up guide](docs/TOPUP.md) · [Sales overview](docs/images/till/overview.png) · [Payouts](docs/images/till/payouts.png)
+A newly issued card leaves Setup empty. Its holder chooses and confirms a PIN on a paired POS at the first top-up. Existing 4.0 cards keep their current PIN. [Top-up guide](docs/TOPUP.md)
 
-**Compatibility.** Use a Card 4.x card and a Card 4.0 registry that supports your federation's Bitcoin mint (v1 or v2). In Fedimint Card Setup, choose the federation the till joined and sign in to the registry that will approve its claim. Keep a compatible till for older cards. Spend or withdraw their balance and settle outstanding holds before resetting them. [Registry pairing](docs/TILL-CLAIM.md)
+## Merchant till
+
+A till can hold one merchant wallet per federation. Use Till admin to join a federation, pair a POS phone, review sales and pay out the proceeds. POS can also load a customer's card from one Lightning payment, even when the till starts with an empty wallet. The customer reviews the card credit, fixed top-up fee and total before choosing **Show payment QR**. [Top-up guide](docs/TOPUP.md) · [Sales overview](docs/images/till/overview.png) · [Payouts](docs/images/till/payouts.png)
+
+**Compatibility.** Use a Card 4.x card and a Card 4.1 registry that supports your federation's Bitcoin mint (v1 or v2). In Fedimint Card Setup, choose the federation the till joined and sign in to the registry that will approve its claim. Keep a compatible till for older cards. Spend or withdraw their balance and settle outstanding holds before resetting them. [Registry pairing](docs/TILL-CLAIM.md)
 
 ### Install the till and POS
 
-| Platform | Release 0.1.0 |
+| Platform | Till release 0.2.0 |
 |---|---|
-| Docker | Use the [tagged Compose file](https://github.com/fedimintcard/fedimintcard/blob/till-v0.1.0/compose.yaml) for Linux amd64 or arm64. [Installation and backup](docs/TILL-DOCKER.md) |
-| StartOS | Back up an existing Card 4.0 till. Sideload revision `0.1.0:12` for [x86_64](https://github.com/fedimintcard/fedimintcard/releases/download/till-v0.1.0/fedimintcard-till-0.1.0-12-x86_64.s9pk) or [aarch64](https://github.com/fedimintcard/fedimintcard/releases/download/till-v0.1.0/fedimintcard-till-0.1.0-12-aarch64.s9pk). [Package checksums](https://github.com/fedimintcard/fedimintcard/releases/download/till-v0.1.0/SHA256SUMS) · [Setup and pairing](https://github.com/bobodread876/fedimintcard-till-startos/blob/7ddd06d51ab1297c90edb48e94b685b29d16d2b0/instructions.md) |
+| Docker | Use the [tagged Compose file](https://github.com/fedimintcard/fedimintcard/blob/till-v0.2.0/compose.yaml) for Linux amd64 or arm64. [Installation and backup](docs/TILL-DOCKER.md) |
+| StartOS | Back up the existing till. Install the signed package for your processor and verify its checksum. [StartOS downloads](https://github.com/bobodread876/fedimintcard-till-startos/releases) · [Merchant guide](https://github.com/bobodread876/fedimintcard-till-startos/blob/main/instructions.md) |
 | Umbrel | Follow the [official store submission](https://github.com/getumbrel/umbrel-apps/pull/6423) for availability. |
 | Android POS | Install [Fedimint Card POS on Google Play](https://play.google.com/store/apps/details?id=org.fedimintcard.pos). The separately signed [build 8 APK](https://github.com/fedimintcard/fedimintcard/releases/download/till-v0.1.0/FedimintCard-POS-1.1.0-8.apk) supports arm64-v8a and x86_64. Update through the channel you originally installed from. [APK checksum](https://github.com/fedimintcard/fedimintcard/releases/download/till-v0.1.0/FedimintCard-POS-1.1.0-8.apk.sha256) |
 | Setup app | Install [Fedimint Card Setup on Google Play](https://play.google.com/store/apps/details?id=org.fedimintcard.provisioner) to provision cards and approve tills. For iPhone access, see the [Setup downloads](https://fedimintcard.org/downloads). [Operator guide](apps/provisioner/README.md) |

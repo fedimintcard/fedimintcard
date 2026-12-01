@@ -15,6 +15,39 @@ When you run `till admin`, the browser controls listen separately at `127.0.0.1:
 Only the merchant credential opens those controls, and the managed POS API requires its own bearer
 token for all requests, including loopback. See [Merchant till setup](TILL-DOCKER.md).
 
+## Federation wallets
+
+One running till can hold one merchant wallet for each connected federation. The merchant
+adds a federation invite under **Add a federation wallet** in the till console, or posts
+`{"invite":"…"}` to the authenticated `/admin/wallets` endpoint. This leaves the original
+wallet and paired register in place. The wallet selector controls which balance, sales,
+obligations, payout settings and withdrawal history the merchant sees.
+
+A paired POS can list the wallets with `GET /v1/wallets`. Each wallet has a full
+`federation_id`, availability and mint version. Wallet-scoped responses carry the
+`X-Fedimint-Wallet` header. Keep its value with the operation and send it back when
+requesting a top-up, checking a receipt, loading a card or refunding a payment. An
+unattached top-up in a till with multiple wallets needs an explicit wallet. If a request
+supplies a wallet for a different card or eCash payment, the till refuses it.
+
+The till routes a card using the federation in the registry's card record. The wallet
+verifies the card during the operation. For phone eCash the wallet validates the actual
+notes. Legacy receipts stay with their original wallet. The global sales list includes
+the federation ID on each row because two wallets can both have sale number 1. A pay
+refund stays with its original wallet and keeps the existing payer and credential checks.
+
+For offline payments, fetch `GET /v1/offline/kit?phone=<phone-id>` with the selected
+wallet header. A request without a header receives the primary wallet’s kit. An offline
+phone needs a current kit for the card's federation. On reconnect, `POST /v1/offline/charges`
+can receive charges from multiple kits together. The till identifies the issuing wallet
+from its blinded outputs, verifies each charge, and reports the result for each receipt.
+
+For a filesystem backup, stop the till and preserve the entire data directory together,
+including the original root wallet, `federation-wallets.json`, `wallets/` and
+`wallet-references/`. Resume from that complete directory. Each additional wallet keeps its
+own mnemonic, client database, offline queue, holder obligations and payout journal.
+A missing wallet database must be restored from its backup before that wallet can reopen.
+
 ### On ops
 
 `till serve --ops-url <registry> --ops-token <till_…>` (or `OPS_URL`, `OPS_TILL_TOKEN`; both or
@@ -458,6 +491,14 @@ for slots 0–7 only has slots with no key yet. `free_slots` lists keyed slots o
 `unkeyed_slots` are room as well: the till keys them at the tap that needs them (a load, or a
 charge's change). Room for a top-up is `free_slots.length + unkeyed_slots.length`.
 
+A 4.1 till also returns `card_version` and `holder_pin_required`. An issued 4.0 card has `holder_pin_required: false`. For a newly issued 4.1 card, `true` means the holder must activate it before funding. The till reports empty slot lists until then. Older tills can omit both fields.
+
+## POST /v1/card/first-pin and POST /v1/card/change-pin
+
+Use the paired till and a fresh `X-Card-Link` session for the physical card. Send the eight-character hex `short_id` from balance. A first PIN request carries `new_pin`. A change request also carries `old_pin`. Each PIN is a string of four to eight decimal digits, including any leading zeros. Ask the holder to enter the new PIN twice and compare those entries locally. Keep PINs out of analytics, receipts and retry queues.
+
+The till returns `{"ok":true,"short_id":"<card id>","pin_set":true}` after success. Verify the returned card ID. A `card_not_new` or `wrong_recipient` response stops first top-up before a Lightning invoice. If the link drops, read the same card again. If it still needs activation after an interrupted tap, use the original chosen PIN to finish.
+
 ## POST /v1/topup/fee-inclusive, GET /v1/topup/{topup_id}, POST /v1/topup/{topup_id}/load, GET /v1/topups/waiting
 
 Top-up by Lightning (`docs/TOPUP.md`): the till makes an invoice through the federation's gateway
@@ -470,6 +511,15 @@ rounds `N` to the nearest card amount (at most 3 notes) and answers the top-up. 
 (from `/v1/card/balance`) the till reads that card's free slots from ops (keyed and unkeyed, slots 0 to 23 only), rounds
 to fit them, and refuses a card with none (`409 card_full`) before any invoice exists; the card is recorded as the
 top-up's `for_card`. A card from another federation or mint returns `409 wrong_federation` before an invoice is created.
+
+In the 4.1 candidate the till checks registry identity support before offering a new invoice.
+A targeted invoice is bound to the full registered identity at creation. For an older paid
+targeted invoice with only a short ID, the till first reconciles any journaled application.
+If delivery lacks that evidence and the original identity cannot be established, the paid
+amount stays owed for merchant review. Untargeted loads remain available. Phone card links
+use pre-registered slots on 4.0 cards. Registering additional slots requires a trusted direct
+reader. Check available registered slots before offering a targeted invoice.
+
 
 `200 {"ok":true,"topup_id":"<16 hex>","fee_quote_version":1,"amount_msat":N,"topup_fee_msat":F,"invoice_amount_msat":T,"invoice":"lnbc…","expires_at_ms":E,"state":"waiting","fee_accounting":{…}}`
 
@@ -518,6 +568,11 @@ The routes answer `503 lightning_unavailable` when the till's federation has no 
 wallet can pay with; `POST /v1/pay` answers it too when no gateway can pay the invoice now.
 
 ### POST /v1/pay
+
+**Card 4.1.** Include a per-payment `X-Payment-Key` on creation, replay, scoped
+status reads and refund. Generate 32 random bytes and hex-encode them. Save the key with the
+payment before sending the first request. The existing bearer, card link and client reference
+still apply. See [payment credentials and legacy refunds](PAY.md#payment-credentials-in-the-private-41-candidate).
 
 `{"bolt11":"<invoice>","max_fee_msat":N,"client_ref":"<1-124 bytes>","pin":"<optional, 4-8 digits>"}`,
 with `X-Card-Link` (or, with the POS token only, the relay's card). `max_fee_msat` is optional (the till's cap); `pin` as for

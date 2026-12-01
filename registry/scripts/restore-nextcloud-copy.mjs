@@ -65,7 +65,11 @@ try {
   }
   if (db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok')
     throw new Error('SQLite integrity check failed');
-  console.log('Restore verified in a fresh in-memory registry database');
+  if (db.prepare('SELECT id FROM restore_quarantine').get()) {
+    console.log('Archive verified for inspection only. Registry service is blocked because the source backup omitted offline slot holds.');
+  } else {
+    console.log('Restore verified in a fresh in-memory registry database');
+  }
 } finally {
   db.close();
 }

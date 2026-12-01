@@ -38,7 +38,7 @@
  *   the factory keys now, so no card holds these bytes and there is nothing
  *   left to escrow. Whoever installs the chip next (any operator) asks
  *   `/registry/manager-keys` as for a new chip and becomes its owner; the
- *   derivation is deterministic, so the same master gives the same bytes. A
+ *   new issuance receives a fresh set. A
  *   "released" flag would keep a key set no card carries in every backup, for
  *   no reader: the completion row below is the audit trail;
  * - a `card_resets` row: who, when, the chip, the old short id and the proof.
@@ -121,7 +121,7 @@ interface ChipRow {
 function openOnChip(sql: Sql, chip: string, shortId: string): ChipRow[] {
   return sql
     .exec(
-      `SELECT c.short_id, c.pin_set, b.operator_id FROM cards c LEFT JOIN batches b ON b.batch_id = c.batch_id
+      `SELECT c.short_id, (c.pin_set OR c.holder_reserved) AS pin_set, b.operator_id FROM cards c LEFT JOIN batches b ON b.batch_id = c.batch_id
        WHERE c.chip = ? AND c.short_id != ? AND c.reset_at IS NULL AND c.replaced_by IS NULL`,
       chip,
       shortId,
@@ -198,7 +198,11 @@ export function resetCheck(sql: Sql, operatorId: number, shortId: string, chip: 
   let pinFree = false;
   if (chip !== null) {
     const others = chip === card?.chip || !card || card.chip === null ? openOnChip(sql, chip, shortId) : [];
+    const escrow = escrowOwner(sql, chip);
+    const conflict = (escrow !== null && escrow !== operatorId) || others.some(row => row.operator_id !== operatorId);
+    if (conflict) reasons.push('this chip has an unresolved ownership conflict');
     for (const row of others) {
+      if (row.operator_id !== operatorId) continue;
       if (row.pin_set) {
         // Ops thinks the chip carries this finished card: resetting would close it.
         reasons.push(`ops records card ${row.short_id} on this chip`);
@@ -207,9 +211,10 @@ export function resetCheck(sql: Sql, operatorId: number, shortId: string, chip: 
       reasons.push(...holdingReasons(theirs).map(r => `card ${row.short_id}: ${r}`));
       held = sumHoldings([held, theirs]);
     }
+    const reserved = card !== null && Number(sql.exec('SELECT holder_reserved FROM cards WHERE short_id = ?', shortId).one().holder_reserved) === 1;
     pinFree =
-      escrowOwner(sql, chip) === operatorId &&
-      (card === null || (card.chip === chip && !card.pin_set)) &&
+      escrow === operatorId &&
+      (card === null || (card.chip === chip && !card.pin_set && !reserved)) &&
       reasons.length === 0 &&
       isEmpty(held);
     if (!card && !pinFree && reasons.length === 0) {
@@ -331,6 +336,7 @@ export function completeReset(
   const sql = storage.sql;
   const done = parseCompletion(shortId, r);
   return storage.transactionSync(() => {
+    if (resetOwner(sql, shortId, done.chip) !== operatorId) throw new NotFound(`no card ${shortId}`);
     const old = storedCard(sql, shortId);
     if (old && old.chip !== null && old.chip !== done.chip) {
       throw new Conflict(`card ${shortId} was installed on another chip`);
@@ -352,6 +358,7 @@ export function completeReset(
     // Every other open row on the chip: a finished one means the chip carries
     // that card now; this operator's stopped ones (PIN never set) close here.
     const others = openOnChip(sql, done.chip, shortId);
+    if (others.some(row => row.operator_id !== operatorId)) throw new Conflict('this chip has an unresolved ownership conflict');
     const finished = others.find(row => row.pin_set);
     if (finished) {
       throw new Conflict(`this chip carries card ${finished.short_id} now, not ${shortId}`);
@@ -363,7 +370,7 @@ export function completeReset(
       }
       const linked = escrow.short_id === null ? null : String(escrow.short_id);
       if (linked !== null && linked !== shortId && !wasReset(sql, linked) && !closing.includes(linked)) {
-        throw new Conflict(`this chip carries card ${linked} now, not ${shortId}`);
+        throw new Conflict('this chip’s escrow belongs to a different card');
       }
       sql.exec('DELETE FROM manager_keys WHERE chip = ?', done.chip);
     }

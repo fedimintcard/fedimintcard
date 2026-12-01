@@ -1,5 +1,6 @@
 [package]
 name = "fedimint-card-sidecar"
+default-run = "card-sidecar"
 description = "Card wallet CLI: holds Fedimint eCash notes on a JavaCard's spend keys"
 edition.workspace = true
 license.workspace = true
@@ -20,6 +21,9 @@ name = "card-sidecar"
 path = "src/main.rs"
 
 [dependencies]
+zeroize = "1"
+percent-encoding = "2"
+tower = { version = "0.5", features = ["util"] }
 anyhow = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -71,4 +75,3 @@ fedimint-testing = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
-tower = { version = "0.5", features = ["util"] }

@@ -1,3 +1,5 @@
+import trust from './registryTrust.json';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {LOAD_FILE_SHA256} from './cardkit';
 import {SLOT_COUNTS} from './cardSetup';
 import {headerHashHex} from './header';
@@ -297,7 +299,7 @@ export interface CardRegistryRow {
   /** Whether SET_PIN succeeded on this card. */
   readonly pin_set: boolean;
   /** The batch's policy: one PIN for all, or one per card. */
-  readonly pin_policy: 'batch' | 'perCard';
+  readonly pin_policy: 'batch' | 'perCard' | 'holder';
   /** Notes issued onto the card, satoshi. Zero is a keyed, PIN'd, empty card. */
   readonly notes_issued: number;
   /**
@@ -336,7 +338,7 @@ export interface RegistryBatch {
   readonly batch_id: number;
   readonly federation_id: string;
   readonly count: number;
-  readonly pin_policy: 'batch' | 'perCard';
+  readonly pin_policy: 'batch' | 'perCard' | 'holder';
   readonly load_sha256: string;
   /** Epoch ms, from the service's clock. */
   readonly created_at: number;
@@ -346,7 +348,7 @@ export interface RegistryBatch {
 export interface BatchRequest {
   readonly federation_id: string;
   readonly count: number;
-  readonly pin_policy: 'batch' | 'perCard';
+  readonly pin_policy: 'batch' | 'perCard' | 'holder';
   readonly load_sha256: string;
 }
 
@@ -433,12 +435,18 @@ export class RegistryClient extends HttpTransport {
       body: row,
       operation: 'post-card',
     });
-    // The service answers what it stored; a service that answers nothing but
-    // 200 stored exactly what was sent, so the sent row is the record.
-    const stored: unknown = json.stored;
-    return (
-      typeof stored === 'object' && stored !== null ? stored : row
-    ) as StoredCard;
+    const stored = json.stored as StoredCard | undefined;
+    if (!stored || !Number.isSafeInteger(stored.received_at) ||
+        stored.short_id !== row.short_id || stored.batch_id !== row.batch_id ||
+        stored.installed_at !== row.installed_at || stored.load_sha256 !== row.load_sha256 ||
+        stored.pin_set !== row.pin_set || stored.pin_policy !== row.pin_policy ||
+        stored.notes_issued !== row.notes_issued ||
+        (stored.chip ?? null) !== (row.chip ?? null) ||
+        (stored.slot_count ?? 8) !== (row.slot_count ?? row.slot_pubkeys?.length ?? 8) ||
+        JSON.stringify(stored.slot_pubkeys ?? []) !== JSON.stringify(row.slot_pubkeys ?? [])) {
+      throw new ApiServiceError('registry did not confirm this card registration', 200, undefined, 'post-card');
+    }
+    return stored;
   }
 
   /**
@@ -564,6 +572,11 @@ export class RegistryClient extends HttpTransport {
     const key = json.key;
     if (typeof key !== 'string' || !/^04[0-9a-f]{128}$/.test(key)) {
       throw new ApiServiceError("the registry's certificate key is malformed", 200, undefined, 'cert-key');
+    }
+    const pins: Record<string, string> = trust.issuers;
+    const origin = this.options.baseUrl;
+    if (Object.values(REGISTRY_ORIGINS).includes(origin) && pins[origin] !== key) {
+      throw new ApiServiceError('the registry certificate key does not match this build’s trusted issuer', 200, undefined, 'cert-key');
     }
     return key;
   }
@@ -876,7 +889,9 @@ type StoreSession = import('./store').Session;
  * card's record survives a network that went away.
  */
 export class RegistryStoreApi implements CardOps, TillOps {
-  private readonly outbox: RegistryOutbox;
+  private operatorId: number | null = null;
+  private batchGeneration = 0;
+  private config: StoreBatchConfig | null = null;
   /** The batch id the registry answered; every card row names it. */
   private batchId: number | null = null;
   /** The bearer token from the last sign-in, in memory only: never persisted. */
@@ -885,9 +900,7 @@ export class RegistryStoreApi implements CardOps, TillOps {
   constructor(
     private readonly client: RegistryClient,
     private readonly origin: string,
-  ) {
-    this.outbox = new RegistryOutbox(client);
-  }
+  ) {}
 
   get serviceUrl(): string {
     return this.origin;
@@ -899,6 +912,9 @@ export class RegistryStoreApi implements CardOps, TillOps {
     options?: {signal?: AbortSignal},
   ): Promise<{operatorId: number; token: string}> {
     const s = await this.client.operatorSession(name, password, options?.signal);
+    this.batchId = null;
+    this.batchGeneration++;
+    this.operatorId = s.operator_id;
     this.current = s.token;
     return {operatorId: s.operator_id, token: s.token};
   }
@@ -907,6 +923,9 @@ export class RegistryStoreApi implements CardOps, TillOps {
   async signOut(): Promise<void> {
     const token = this.current;
     this.current = null;
+    this.operatorId = null;
+    this.batchId = null;
+    this.batchGeneration++;
     if (token !== null) {
       await this.client.signOut(token);
     }
@@ -966,6 +985,8 @@ export class RegistryStoreApi implements CardOps, TillOps {
   /** Open the batch once; a card row cannot be posted before it. */
   async postBatch(config: StoreBatchConfig): Promise<void> {
     const token = this.token();
+    const generation = ++this.batchGeneration;
+    this.batchId = null;
     const batch = await this.client.createBatch(token, {
       // The federation's id, decoded from the invite on the phone; never the
       // invite text, which also carries guardian addresses (OPS-PLAN § 9.4).
@@ -974,42 +995,105 @@ export class RegistryStoreApi implements CardOps, TillOps {
       pin_policy: config.pinPolicy,
       load_sha256: LOAD_FILE_SHA256,
     });
+    if (generation !== this.batchGeneration || token !== this.current) {
+      throw new Error('the operator or batch changed while opening the batch');
+    }
     this.batchId = batch.batch_id;
+    this.config = {...config};
+  }
+
+  /** Precommit the identity before installing its certificate and closing issuance.
+   * A held record is never replayed until a successful card read promotes it.
+   */
+  async prepareIssuance(chip: string, slot0: string): Promise<void> {
+    const scope = this.journalPrefix();
+    const batchId = this.batchId;
+    const config = this.config;
+    if (!batchId || !config || !/^[0-9a-f]{64}$/.test(slot0)) throw new Error('no confirmed batch or card identity');
+    const federationId = decodeInvite(config.federation)?.federationId ?? config.federation;
+    if (!/^[0-9a-f]{64}$/.test(federationId)) throw new Error('a verified federation ID is required to save issuance');
+    const key = this.issuanceKey(chip, slot0);
+    const frozen = await AsyncStorage.getItem(key);
+    if (frozen !== null) {
+      const held = JSON.parse(frozen);
+      if (held.scope !== scope || held.federation !== federationId ||
+          held.policy !== config.pinPolicy || held.dailyLimitSat !== config.dailyLimitSat) {
+        throw new Error('Continue this card with its original registry, operator, federation and batch settings.');
+      }
+      return;
+    }
+    await AsyncStorage.setItem(key, JSON.stringify({
+      scope, batchId, installedAt: Date.now(), federation: federationId,
+      policy: config.pinPolicy, dailyLimitSat: config.dailyLimitSat,
+    }));
+  }
+
+  private issuanceKey(chip: string, slot0: string): string {
+    return 'fedimintcard.issuance.v1/' + encodeURIComponent(chip) + '/' + slot0;
   }
 
   /** Post one card row, or hold it in the outbox when the registry is away. */
   async postCard(row: StoreRow): Promise<void> {
     const token = this.token();
-    const body = this.row(row);
-    try {
-      await this.client.postCard(token, body);
-    } catch (e) {
-      // A 401 is not a reason to keep a row: the pass behind it cannot succeed
-      // either, and the store signs out on that error.
-      if (e instanceof ApiServiceError && e.status === 401) {
-        throw e;
+    const scope = this.journalPrefix();
+    const displayBatch = this.batchId;
+    let body = this.row(row);
+    const issuedKey = row.ok && body.chip && body.slot_pubkeys?.[0]
+      ? this.issuanceKey(body.chip, body.slot_pubkeys[0])
+      : null;
+    const frozen = issuedKey ? await AsyncStorage.getItem(issuedKey) : null;
+    if (frozen !== null) {
+      const held = JSON.parse(frozen);
+      if (held.scope !== this.journalPrefix() || held.policy !== body.pin_policy ||
+          !Number.isSafeInteger(held.batchId) || !Number.isSafeInteger(held.installedAt)) {
+        throw new Error('the original card registration does not match this session');
       }
-      // Anything else leaves the row queued with exactly these bytes, so what
-      // a programmed card did is never dropped because reporting it failed.
-      this.outbox.add(body);
+      body = {...body, batch_id: held.batchId, installed_at: held.installedAt};
     }
+    if (this.token() !== token || this.journalPrefix() !== scope) throw new Error('registration scope changed');
+    const key = this.journalKey(body);
+    // Commit the allowlisted issuance record before the network can fail. A
+    // closed session keeps it under the issuing operator and original origin.
+    await AsyncStorage.setItem(key, JSON.stringify({body, displayAt: row.at, displayBatch}));
+    if (issuedKey && frozen) await AsyncStorage.removeItem(issuedKey);
+    await this.deliver(token, key, body);
   }
 
-  /** One retry pass; resolves to the rows the registry has now answered. */
-  async retryPending(
-    rows: readonly StoreRow[],
-    session: StoreSession,
-  ): Promise<readonly StoreRow[]> {
-    const {posted} = await this.outbox.retryAll(session.token);
-    if (posted === 0) {
-      return [];
+  private journalPrefix(): string {
+    if (this.operatorId === null) throw new Error('sign in to read registrations');
+    return 'fedimintcard.registration.v1/' + encodeURIComponent(this.origin) + '/' + this.operatorId + '/';
+  }
+
+  private journalKey(body: CardRegistryRow): string {
+    return this.journalPrefix() + body.batch_id + '/' + encodeURIComponent(body.short_id) + '/' + body.installed_at;
+  }
+
+  private async deliver(token: string, key: string, body: CardRegistryRow): Promise<void> {
+    if (this.token() !== token || this.journalKey(body) !== key) throw new Error('registration scope changed');
+    await this.client.postCard(token, body);
+    await AsyncStorage.removeItem(key);
+  }
+
+  async retryPending(rows: readonly StoreRow[], session: StoreSession): Promise<readonly StoreRow[]> {
+    if (this.token() !== session.token || this.operatorId !== session.operatorId) return [];
+    const prefix = this.journalPrefix();
+    const keys = (await AsyncStorage.getAllKeys()).filter(k => k.startsWith(prefix));
+    const answered: StoreRow[] = [];
+    for (const key of keys) {
+      const frozen = await AsyncStorage.getItem(key);
+      if (frozen === null) continue;
+      const {body, displayAt, displayBatch} = JSON.parse(frozen) as {body: CardRegistryRow; displayAt: number; displayBatch: number};
+      try {
+        await this.deliver(session.token, key, body);
+      } catch (error) {
+        if (error instanceof ApiServiceError && error.status === 401) throw error;
+        continue;
+      }
+      if (displayBatch === this.batchId) {
+        answered.push(...rows.filter(r => r.id === body.short_id && r.at === displayAt));
+      }
     }
-    const answered = new Set(
-      this.outbox.all
-        .filter(r => !r.pending)
-        .map(r => r.row.short_id),
-    );
-    return rows.filter(r => answered.has(r.id));
+    return answered;
   }
 
   /**

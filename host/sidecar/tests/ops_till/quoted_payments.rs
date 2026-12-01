@@ -127,6 +127,17 @@ struct Trace {
 }
 
 async fn tap(addr: SocketAddr, path: &str, body: Value, card: Arc<Mutex<SoftCard>>, cut: Cut) -> anyhow::Result<(u16, Value, Trace)> {
+    tap_with_headers(addr, path, body, card, cut, reqwest::header::HeaderMap::new()).await
+}
+
+async fn tap_with_headers(
+    addr: SocketAddr,
+    path: &str,
+    body: Value,
+    card: Arc<Mutex<SoftCard>>,
+    cut: Cut,
+    headers: reqwest::header::HeaderMap,
+) -> anyhow::Result<(u16, Value, Trace)> {
     let mut ws_request = format!("ws://{addr}/v1/card/link").into_client_request()?;
     ws_request.headers_mut().insert("Authorization", format!("Bearer {POS_TOKEN}").parse()?);
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_request).await?;
@@ -165,6 +176,7 @@ async fn tap(addr: SocketAddr, path: &str, body: Value, card: Arc<Mutex<SoftCard
     let response = reqwest::Client::new()
         .post(format!("http://{addr}{path}"))
         .bearer_auth(POS_TOKEN)
+        .headers(headers)
         .header("X-Card-Link", id)
         .timeout(Duration::from_secs(130))
         .json(&body)
@@ -188,7 +200,7 @@ fn request(cref: &str) -> Value {
 }
 
 fn approval(cref: &str, q: &Value) -> Value {
-    json!({"client_ref":cref,"price_msat":PRICE,"quote_id":q["quote_id"],"debit_msat":q["debit_msat"],"pin":"1234"})
+    json!({"client_ref":cref,"price_msat":q["price_msat"],"quote_id":q["quote_id"],"debit_msat":q["debit_msat"],"pin":"1234"})
 }
 
 async fn get(addr: SocketAddr, path: &str) -> anyhow::Result<Value> {
@@ -212,7 +224,8 @@ async fn quote(shop: &Shop, addr: SocketAddr, cref: &str) -> anyhow::Result<Valu
 
 async fn economic_receipt(shop: &Shop, addr: SocketAddr, cref: &str, q: &Value, receipt: &Value, before: u64) -> anyhow::Result<()> {
     let debit = q["debit_msat"].as_u64().unwrap();
-    let credit = PRICE + q["overpaid_msat"].as_u64().unwrap();
+    assert_eq!(receipt["price_msat"], q["price_msat"]);
+    let credit = q["price_msat"].as_u64().unwrap() + q["overpaid_msat"].as_u64().unwrap();
     let sum = |k: &str| receipt[k].as_array().unwrap().iter().map(|n| n["msat"].as_u64().unwrap()).sum::<u64>();
     assert_eq!(sum("inputs") - sum("change"), debit);
     assert_eq!(receipt["fees_msat"], q["fees_msat"]);
@@ -381,12 +394,15 @@ async fn quoted_stale_plan_cannot_charge_after_another_terminal_spends_the_cards
     let shop = &shop;
     shop.run(|addr| async move {
         let cref = "quoted-stale";
-        let large = 2_096_000u64;
+        // Both mint fee schedules can fund either half. After the competing sale's fee,
+        // the remainder is below the first quote on either mint.
+        let large = START / 2;
         let (status, old, trace) = tap(addr, Q, json!({"client_ref":cref,"price_msat":large}), shop.card.clone(), Cut::None).await?;
         assert_eq!(status, 200, "{old}");
         assert!(trace.signatures.is_empty());
         let other_ref = "quoted-separate-sale";
-        let other = quote(shop, addr, other_ref).await?;
+        let (status, other, _) = tap(addr, Q, json!({"client_ref":other_ref,"price_msat":large}), shop.card.clone(), Cut::None).await?;
+        assert_eq!(status, 200, "{other}");
         let before = shop.till.cw.wallet.balance_msat().await?;
         let (status, receipt, _) = tap(addr, C, approval(other_ref, &other), shop.card.clone(), Cut::None).await?;
         assert_eq!(status, 200, "{receipt}");
@@ -492,3 +508,6 @@ async fn quoted_concurrent_confirmations_credit_the_till_once() -> anyhow::Resul
     .await??;
     Ok(())
 }
+
+#[path = "portfolio.rs"]
+mod portfolio;

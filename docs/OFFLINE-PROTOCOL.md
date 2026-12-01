@@ -1,5 +1,9 @@
 # Offline payments: the contract between card, registry, till and apps
 
+### 4.1 holder activation
+
+SELECT answers `04 01`. Once the certificate and registry key are present, issuer setup is closed. Setup verifies the certificate, slot states, daily limit and absence of a PIN before reporting the card ready for handoff. The card refuses value until its holder sets a PIN in an anchored selection. Charge and offline signing continue to require the PIN. Setup reads the installed registry verification key with GET_REGISTRY_KEY (`B0 46 00 00 00`, 33 compressed SEC1 bytes) and compares it with the issuer's known key. The registry checks the card's signed holder-PIN proof before accepting activation. The APDU order below describes 4.0 where it sets the PIN during issuance.
+
 Status: 2026-11-07, for `OFFLINE-PLAN.md` F3–F5. Applet 4.0 is built (branch `card-4.0`); its commands are
 in `FedimintCardApplet.java`'s class comment and are the source of truth for § 1. § 7 (stranded
 slots, ENG-867) added 2026-11-14.
@@ -236,17 +240,17 @@ phone's caps bound.
 - **Release rules.** After recording, each report releases the card's open rows past the grace,
   per transaction, through § 6's signing, written only if the transaction is still unseen, has
   not landed, and every slot is still held when the signing ends:
-  - a spent slot only on its own `unspent: true` in that report;
-  - a change slot when a spent slot of its transaction is `unspent: true` in that report: one
-    unspent input proves the transaction never landed;
-  - a change slot whose transaction has no spent row, with no flag: no slot signed it (the card
-    was pulled between SET_CHANGE and SIGN, `POS-OFFLINE.md` risk 5), so nothing can land and the
-    federation is not asked;
+  - a spent slot only when its till reports unspent and an independent quorum of the card's
+    pinned guardians agrees for that slot's current nonce;
+  - a change slot when an input held for that transaction passes the same check. A change-only
+    report with no prior release stays held. An incomplete report cannot establish that no
+    input signed the transaction;
   - a change slot whose transaction is released already: a spent slot of it was, at an earlier
     report, and the gate below refuses it for good.
 
   The released note pays again and the released change slot takes change again.
-- **Spent at the federation.** `spent: true` on a spent slot the registry takes marks its note
+- **Spent at the federation.** After an independent guardian quorum confirms the exact nonce,
+  `spent: true` on a spent slot the registry takes marks its note
   spent under the transaction's txid and deletes the row, at once, signing no release: the slot
   renews at the next PIN charge like any spent slot, and the till marks its own note spent. The
   transaction landed, so its change is real: a change slot of a transaction with a note spent
@@ -270,9 +274,9 @@ phone's caps bound.
   which a till only logs: it still holds, so its sales succeed, and nothing is released until the
   registry is v13. The registry deploys first (`ROLLOUT-OFFLINE.md` step 8).
 
-As built (registry migration v13, `offline.ts` `recordStranded`, `cards.ts` `openStrandings`):
-`strandings` is not in the nightly backup, so a restore restarts the grace of what was held and
-the tills report it again. Without `CERT_SIGNING_KEY` the rows are recorded and nothing is signed;
+Registry backup formats 3 and 4 preserve each hold, its reporting till and its original grace date.
+Formats 1 and 2 omitted that evidence. The current importer keeps supported legacy archives
+offline for inspection. See [registry restore requirements](../registry/OPERATOR-TRUST.md). Without `CERT_SIGNING_KEY` the rows are recorded and nothing is signed;
 they stay held and `due` until a key is set. The registry trusts the till's flags as it trusts
 outcomes. A sale another till took offline and has not reported yet is held until that till
 reports it, but only for the grace: a till that stays off ops for longer than 37 days can have

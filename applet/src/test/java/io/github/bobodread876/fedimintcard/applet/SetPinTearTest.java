@@ -27,6 +27,42 @@ class SetPinTearTest {
         return true;
     }
 
+    static Card halfClosed(boolean certFirst) throws Exception {
+        Card c = new Card(certFirst);
+        if (!certFirst) assertEquals(0x9000, c.tx(0x34, 0, TEST_REGISTRY_KEY).getSW());
+        return c;
+    }
+
+    static int close(Card c, boolean certFirst) {
+        return certFirst ? c.tx(0x34, 0, TEST_REGISTRY_KEY).getSW() : c.tx(0x31, 0, CardTestSupport.TEST_CERT).getSW();
+    }
+
+    @Test
+    void aTearDuringEitherFinalSetupWriteLeavesAClosedOrRetryableCard() throws Exception {
+        for (boolean certFirst : new boolean[] {false, true}) {
+            Card sample = halfClosed(certFirst);
+            TearHook.count = 0;
+            assertEquals(0x9000, close(sample, certFirst));
+            int writes = TearHook.count;
+            assertTrue(writes > 2);
+            for (int i = 1; i <= writes; i++) {
+                Card c = halfClosed(certFirst);
+                TearHook.count = 0;
+                TearHook.target = i;
+                close(c, certFirst);
+                assertNotNull(TearHook.tornAt, "the requested close write was reached");
+                TearHook.target = 0;
+                c.powerCycle();
+                boolean closed = (Boolean)c.field("registryKeySet") && ((byte[])c.field("cert"))[0] != 0;
+                if (!closed) assertEquals(0x9000, close(c, certFirst), "retry at " + i);
+                assertNotNull(c.field("workKeys"));
+                assertEquals(0x6985, close(c, certFirst));
+                assertEquals(0x9000, c.tx(0x19, 0, Headers.anchor()).getSW());
+                assertEquals(0x9000, c.tx(SET_PIN, 0, PIN).getSW());
+            }
+        }
+    }
+
     @Test
     void aSetPinTornAnywhereIsSetWithItsKeysOrNotSetAtAll() throws Exception {
         Card c = blank();
@@ -43,8 +79,8 @@ class SetPinTearTest {
             if (trace.get(i).contains("genKeyPair")) keys = i + 1;
             if (trace.get(i).contains("pin.update")) update = i + 1;
         }
-        assertTrue(commit > 0 && keys > 0 && update > 0, all);
-        assertTrue(keys < update && update < commit, "the work keys, the PIN, then the state byte:\n" + all);
+        assertTrue(commit > 0 && keys == -1 && update > 0, all);
+        assertTrue(update < commit, "only the PIN, then the state byte:\n" + all);
         System.out.println("SET_PIN tear sweep: " + total + " writes, each torn");
         List<String> wrong = new ArrayList<>();
         int unset = 0, set = 0;

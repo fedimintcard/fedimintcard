@@ -56,8 +56,7 @@ export function resumeReasons(
   const old = storedCard(sql, oldId);
   if (old) {
     if (cardOwner(sql, oldId) !== operatorId) {
-      // Nothing about another operator's card is said beyond this.
-      return {reasons: [`card ${oldId} is another operator’s`], held: zero(), known: true};
+      return {reasons: ['this chip has an unresolved ownership conflict'], held: zero(), known: false};
     }
     if (old.chip !== chip) {
       reasons.push(
@@ -68,6 +67,8 @@ export function resumeReasons(
     }
     if (old.pin_set) {
       reasons.push(`ops records card ${oldId} with its PIN set`);
+    } else if (old.pin_policy === 'holder') {
+      reasons.push(`ops records card ${oldId} as issued for a holder PIN`);
     }
     if (old.reset_at !== null) {
       reasons.push(`card ${oldId} was reset`);
@@ -88,16 +89,16 @@ export function resumeReasons(
   // finishing this one would leave two live rows for one chip.
   const others = sql
     .exec(
-      `SELECT short_id FROM cards
-       WHERE chip = ? AND short_id != ? AND short_id != ? AND reset_at IS NULL AND replaced_by IS NULL`,
+      `SELECT c.short_id, b.operator_id FROM cards c LEFT JOIN batches b ON c.batch_id=b.batch_id
+       WHERE c.chip = ? AND c.short_id != ? AND c.short_id != ? AND c.reset_at IS NULL AND c.replaced_by IS NULL`,
       chip,
       oldId,
       newId ?? oldId,
     )
-    .toArray()
-    .map(r => String(r.short_id));
-  for (const id of others) {
-    reasons.push(`ops records card ${id} on this chip`);
+    .toArray();
+  if (others.some(row => row.operator_id !== operatorId)) reasons.push('this chip has an unresolved ownership conflict');
+  for (const row of others) {
+    if (row.operator_id === operatorId) reasons.push(`ops records card ${row.short_id} on this chip`);
   }
   return {reasons, held, known: old !== null};
 }

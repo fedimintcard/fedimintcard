@@ -123,6 +123,7 @@ final class SilentCard: BlockingCardChannel {
 
 enum Offline {
     static let base = "http://10.0.0.2:9877"
+    static let pairing = TillPairing(baseURL: base, token: "tok")
     static let day: Int64 = 86_400_000
     static let t0: Int64 = 1_800_000_000_000
 
@@ -177,9 +178,9 @@ final class Runner {
 
     /// The store open, and a kit from the till.
     func ready() async {
-        phone.tillChanged(to: Offline.base)
+        phone.tillChanged(to: Offline.pairing)
         await phone.start()
-        let kept = await phone.refreshKit(client: client, federationId: "fed1", tillURL: Offline.base)
+        let kept = await phone.refreshKit(client: client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertTrue(kept, "the kit is kept")
     }
 
@@ -195,7 +196,7 @@ final class Runner {
             await send(.chargeDone(chargeId: cid, result: r))
         case .startLocalCharge(let cid, let price, let ref, let pin):
             let r = await phone.charge(card: SilentCard(), priceMsat: price, clientRef: ref, pin: pin) { [unowned self] in
-                _ = await self.phone.refreshKit(client: self.client, federationId: "fed1", tillURL: Offline.base)
+                _ = await self.phone.refreshKit(client: self.client, federationId: "fed1", pairing: Offline.pairing)
             }
             await send(.chargeDone(chargeId: cid, result: r))
         default:
@@ -750,7 +751,7 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.core.waiting = ["t1", "t2"]
         r.till.answer("/v1/offline/charges", 200, #"{"ok":true,"results":[{"txid":"t1","status":"queued"},{"txid":"t2","status":"already"}]}"#)
-        let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 2, drainedEmpty: true))
         XCTAssertEqual(r.core.marked.count, 1)
         let posts = r.till.requests.filter { $0.url.path == "/v1/offline/charges" }
@@ -772,7 +773,7 @@ final class OfflineFlowTests: XCTestCase {
             case "unreachable": r.till.fail("/v1/offline/charges", .unreachable)
             default: r.till.fail("/v1/offline/charges", .timeout)
             }
-            let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+            let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
             XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 0, drainedEmpty: false), fail)
             XCTAssertTrue(r.core.marked.isEmpty, fail)
             XCTAssertEqual(r.core.waiting, ["t1"], fail)
@@ -785,15 +786,14 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.core.waiting = ["t1"]
         r.till.answer("/v1/offline/charges", 200, #"{"ok":true,"results":[{"txid":"t1","status":"refused","code":"internal","retry":true}]}"#)
-        let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 0, drainedEmpty: false))
         XCTAssertEqual(r.till.paths.filter { $0 == "/v1/offline/charges" }.count, 1, "one round, not twenty")
-        // Another till paired meanwhile: nothing is sent to it (a minute on, past the stop's wait:
-        // the sync drains, and stops at the pairing).
+        // A stale sync stops before it reads or sends another batch, even after the retry delay.
         r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs
-        r.phone.tillChanged(to: "http://10.0.0.9:9877")
-        _ = await r.phone.sync(client: r.client, tillURL: Offline.base)
-        XCTAssertEqual(syncDrains(r), 2)
+        r.phone.tillChanged(to: TillPairing(baseURL: "http://10.0.0.9:9877", token: "tok"))
+        _ = await r.phone.sync(client: r.client, pairing: Offline.pairing)
+        XCTAssertEqual(syncDrains(r), 1)
         XCTAssertEqual(r.till.paths.filter { $0 == "/v1/offline/charges" }.count, 1)
     }
 
@@ -804,20 +804,20 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.core.waiting = ["t1", "t2"]
         r.till.answer("/v1/offline/charges", 200, Self.answer([("t1", "refused", "internal", true), ("t2", "refused", "internal", true)]))
-        let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 0, drainedEmpty: false))
         XCTAssertEqual(r.phone.snapshot.syncStopped, "the till took none of 2 (it asked for them again later)")
         XCTAssertEqual(offlinePanelLines(r.phone.snapshot, nowMs: r.now).last, "Sync stopped: the till took none of 2 (it asked for them again later)")
         XCTAssertEqual(posts(r).count, 1)
         let drains = syncDrains(r)
         r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs - 1
-        let quiet = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let quiet = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(quiet, OfflinePhone.SyncOutcome())
         XCTAssertEqual(posts(r).count, 1, "not again within the minute")
         XCTAssertEqual(syncDrains(r), drains, "nor drained")
         r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs
         r.till.answer("/v1/offline/charges", 200, Self.answer([("t1", "queued", nil, nil), ("t2", "queued", nil, nil)]))
-        let again = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let again = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(again, OfflinePhone.SyncOutcome(synced: 2, drainedEmpty: true))
         XCTAssertEqual(posts(r).count, 2)
         XCTAssertNil(r.phone.snapshot.syncStopped, "a drain that finds nothing clears the line")
@@ -841,16 +841,16 @@ final class OfflineFlowTests: XCTestCase {
             await r.ready()
             r.core.waiting = ["t1"]
             set(r.till)
-            let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+            let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
             XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 0, drainedEmpty: false), why)
             XCTAssertEqual(r.core.waiting, ["t1"], why)
             XCTAssertEqual(r.phone.snapshot.syncStopped, why)
             XCTAssertEqual(offlinePanelLines(r.phone.snapshot, nowMs: r.now).last, "Sync stopped: \(why)")
             r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs - 1
-            _ = await r.phone.sync(client: r.client, tillURL: Offline.base)
+            _ = await r.phone.sync(client: r.client, pairing: Offline.pairing)
             XCTAssertEqual(posts(r).count, 1, why)
             r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs
-            _ = await r.phone.sync(client: r.client, tillURL: Offline.base)
+            _ = await r.phone.sync(client: r.client, pairing: Offline.pairing)
             XCTAssertEqual(posts(r).count, 2, why)
         }
     }
@@ -864,11 +864,12 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.core.waiting = ["t1", "t2"]
         let tillB = "http://10.0.0.9:9877"
-        let clientB = TillClient(pairing: { TillPairing(baseURL: tillB, token: "tok") }, transport: r.till)
-        r.phone.tillChanged(to: tillB)
+        let pairingB = TillPairing(baseURL: tillB, token: "tok")
+        let clientB = TillClient(pairing: { pairingB }, transport: r.till)
+        r.phone.tillChanged(to: pairingB)
         r.till.answer("/v1/offline/charges", 200,
                       Self.answer([("t1", "refused", "pool_entry_unknown", false), ("t2", "refused", "pool_entry_unknown", false)]))
-        let out = await r.phone.sync(client: clientB, tillURL: tillB)
+        let out = await r.phone.sync(client: clientB, pairing: pairingB)
         XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 0, drainedEmpty: false))
         XCTAssertEqual(r.core.waiting, ["t1", "t2"], "not refused for good")
         XCTAssertTrue(r.core.refused.isEmpty)
@@ -880,21 +881,21 @@ final class OfflineFlowTests: XCTestCase {
         // B's answer would not change: within the minute a sync neither drains nor posts.
         let drains = syncDrains(r)
         r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs - 1
-        let quiet = await r.phone.sync(client: clientB, tillURL: tillB)
+        let quiet = await r.phone.sync(client: clientB, pairing: pairingB)
         XCTAssertEqual(quiet, OfflinePhone.SyncOutcome())
         XCTAssertEqual(posts(r).count, 1)
         XCTAssertEqual(syncDrains(r), drains)
         // A minute on it asks again, and B still does not know them.
         r.now = Offline.t0 + OfflinePhone.syncRetryAfterMs
-        _ = await r.phone.sync(client: clientB, tillURL: tillB)
+        _ = await r.phone.sync(client: clientB, pairing: pairingB)
         XCTAssertEqual(posts(r).count, 2)
         XCTAssertEqual(r.core.waiting, ["t1", "t2"])
         XCTAssertTrue(r.phone.snapshot.refused.isEmpty)
         // Paired with A again, which takes them.
-        r.phone.tillChanged(to: Offline.base)
+        r.phone.tillChanged(to: Offline.pairing)
         r.now = Offline.t0 + 2 * OfflinePhone.syncRetryAfterMs
         r.till.answer("/v1/offline/charges", 200, Self.answer([("t1", "queued", nil, nil), ("t2", "queued", nil, nil)]))
-        let back = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let back = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(back, OfflinePhone.SyncOutcome(synced: 2, drainedEmpty: true))
         XCTAssertTrue(r.core.waiting.isEmpty)
         XCTAssertNil(r.phone.snapshot.syncStopped)
@@ -907,7 +908,7 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.core.waiting = ["t1", "t2"]
         r.till.answer("/v1/offline/charges", 200, Self.answer([("t1", "queued", nil, nil), ("t2", "refused", "bad_charge", false)]))
-        let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 1, drainedEmpty: false))
         XCTAssertEqual(r.core.waiting, ["t2"])
         XCTAssertTrue(r.phone.snapshot.refused.isEmpty)
@@ -924,7 +925,7 @@ final class OfflineFlowTests: XCTestCase {
         r.core.waiting = ["t1", "t2", "t3"]
         r.till.answer("/v1/offline/charges", 200, Self.answer([("t1", "refused", "pool_entry_reused", false), ("t2", "refused", "pool_entry_expired", false),
                                                                ("t3", "refused", "bad_signature", false)]))
-        let out = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        let out = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(out, OfflinePhone.SyncOutcome(synced: 0, drainedEmpty: true), "a refusal is progress")
         XCTAssertTrue(r.core.waiting.isEmpty)
         XCTAssertEqual(r.phone.snapshot.refused.map(\.code), ["pool_entry_reused", "pool_entry_expired", "bad_signature"])
@@ -967,7 +968,7 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.core.waiting = ["t1"]
         r.till.answer("/v1/offline/charges", 200, #"{"ok":true,"results":[{"txid":"t1","status":"refused","code":"pool_entry_reused","retry":false}]}"#)
-        _ = await r.phone.sync(client: r.client, tillURL: Offline.base)
+        _ = await r.phone.sync(client: r.client, pairing: Offline.pairing)
         XCTAssertEqual(r.phone.snapshot.refused, [RefusedOfflineCharge(txid: "t1", code: "pool_entry_reused", priceMsat: 5000, tsUnixMs: 1)])
         XCTAssertEqual(refusedChargeText(priceMsat: 5000, code: "pool_entry_reused"), "5 sats · pool_entry_reused: the till refused it after the card paid.")
         await r.phone.dismiss(txid: "t1")
@@ -979,7 +980,7 @@ final class OfflineFlowTests: XCTestCase {
 
     func testOnlyAKitForThisPhoneAndFederationIsKept() async {
         let r = Runner()
-        r.phone.tillChanged(to: Offline.base)
+        r.phone.tillChanged(to: Offline.pairing)
         await r.phone.start()
         XCTAssertTrue(r.phone.kitRefreshDue(), "no kit yet")
         let refused: [(Int, String)] = [
@@ -991,12 +992,12 @@ final class OfflineFlowTests: XCTestCase {
         ]
         for (status, body) in refused {
             r.till.answer("/v1/offline/kit", status, body)
-            let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+            let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
             XCTAssertFalse(kept, body)
             XCTAssertNil(r.phone.snapshot.kit, body)
         }
         r.till.answer("/v1/offline/kit", 200, Offline.kit())
-        let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+        let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertTrue(kept)
         XCTAssertEqual(r.phone.snapshot.kit?.kitId, "k1")
         XCTAssertEqual(r.phone.snapshot.kit?.poolEntries, 3)
@@ -1004,23 +1005,23 @@ final class OfflineFlowTests: XCTestCase {
         XCTAssertEqual(kitReq?.url.query, "phone=\(FakeCore.phone)")
         // A failed fetch keeps the kit there was.
         r.till.fail("/v1/offline/kit", .unreachable)
-        let again = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+        let again = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertFalse(again)
         XCTAssertEqual(r.phone.snapshot.kit?.kitId, "k1")
         // It survives the app: a new process reads it back.
         let reopened = OfflinePhone(directory: { try XCTUnwrap(r.phone.storeDirectory) }, prepare: { _ in }, open: { _ in r.core }, clock: { Offline.t0 })
-        reopened.tillChanged(to: Offline.base)
+        reopened.tillChanged(to: Offline.pairing)
         await reopened.start()
         XCTAssertEqual(reopened.snapshot.kit?.kitId, "k1")
     }
 
     func testAFailedFetchWaitsAMinuteNotEveryPoll() async {
         let r = Runner()
-        r.phone.tillChanged(to: Offline.base)
+        r.phone.tillChanged(to: Offline.pairing)
         await r.phone.start()
         r.till.answer("/v1/offline/kit", 404, #"{"ok":false,"error":"not_found"}"#)
         XCTAssertTrue(r.phone.kitRefreshDue())
-        let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+        let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertFalse(kept)
         XCTAssertFalse(r.phone.kitRefreshDue(), "a till without the route is not asked at every poll")
         r.now = Offline.t0 + 59_000
@@ -1028,7 +1029,7 @@ final class OfflineFlowTests: XCTestCase {
         r.now = Offline.t0 + 60_000
         XCTAssertTrue(r.phone.kitRefreshDue())
         r.till.answer("/v1/offline/kit", 200, Offline.kit(issued: r.now))
-        let again = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+        let again = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertTrue(again)
         XCTAssertFalse(r.phone.kitRefreshDue())
     }
@@ -1041,14 +1042,14 @@ final class OfflineFlowTests: XCTestCase {
         XCTAssertFalse(r.phone.kitRefreshDue())
         r.now = Offline.t0 + 10 * 60_000
         XCTAssertTrue(r.phone.kitRefreshDue(), "ten minutes old")
-        _ = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+        _ = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertFalse(r.phone.kitRefreshDue())
         // A local refusal that a new kit may cure asks for one.
         for code in ["offline_pool_exhausted", "offline_kit_expired", "offline_cap_reached"] {
             r.core.outcomes = [.refused(code: code, detail: "d", suggestedMsat: nil, wrongTries: nil, waitS: nil)]
             _ = await r.phone.charge(card: SilentCard(), priceMsat: 5000, clientRef: "s-\(code)", pin: Pin(bytes: Array("1234".utf8)))
             XCTAssertTrue(r.phone.kitRefreshDue(), code)
-            _ = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+            _ = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
             XCTAssertFalse(r.phone.kitRefreshDue(), code)
         }
         r.core.outcomes = [.refused(code: "insufficient", detail: "d", suggestedMsat: nil, wrongTries: nil, waitS: nil)]
@@ -1081,14 +1082,97 @@ final class OfflineFlowTests: XCTestCase {
         await r.ready()
         r.phone.tillChanged(to: nil)
         XCTAssertNotNil(r.phone.snapshot.kit, "a forgotten till's kit stays")
-        r.phone.tillChanged(to: Offline.base)
+        r.phone.tillChanged(to: Offline.pairing)
         XCTAssertNotNil(r.phone.snapshot.kit, "the same till again")
-        r.phone.tillChanged(to: "http://10.0.0.9:9877")
+        r.phone.tillChanged(to: TillPairing(baseURL: "http://10.0.0.9:9877", token: "tok"))
         XCTAssertNil(r.phone.snapshot.kit, "another till: its pool is not this one")
-        XCTAssertNil(r.phone.kitTillURL)
+        XCTAssertNil(r.phone.kitPairingID)
         // A kit fetched for a till no longer paired is not kept.
-        let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", tillURL: Offline.base)
+        let kept = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
         XCTAssertFalse(kept)
+    }
+
+    func testNewCredentialsAtSameURLRequireTheirOwnKit() async throws {
+        let r = Runner()
+        await r.ready()
+        r.core.waiting = ["pending-under-original-pairing"]
+        let replacement = TillPairing(baseURL: Offline.base, token: "replacementToken")
+        r.phone.tillChanged(to: replacement)
+        XCTAssertNil(r.phone.snapshot.kit)
+        let pin = Pin(bytes: Array("1234".utf8))
+        let declined = await r.phone.charge(card: SilentCard(), priceMsat: 1000, clientRef: "new-sale", pin: pin)
+        guard case .declined(.offlineNotReady, _, _, _, _, _) = declined else { return XCTFail("Expected no kit") }
+        XCTAssertTrue(pin.isWiped)
+        XCTAssertTrue(r.core.charges.isEmpty)
+        XCTAssertEqual(r.core.waiting, ["pending-under-original-pairing"])
+
+        let stale = await r.phone.refreshKit(client: r.client, federationId: "fed1", pairing: Offline.pairing)
+        XCTAssertFalse(stale)
+        let client = TillClient(pairing: { replacement }, transport: r.till)
+        r.till.answer("/v1/offline/kit", 200, Offline.kit(id: "replacement"))
+        let refreshed = await r.phone.refreshKit(client: client, federationId: "fed1", pairing: replacement)
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(r.phone.snapshot.kit?.kitId, "replacement")
+        r.phone.tillChanged(to: replacement)
+        XCTAssertEqual(r.phone.snapshot.kit?.kitId, "replacement")
+        let directory = try XCTUnwrap(r.phone.storeDirectory)
+        let file = try String(contentsOf: directory.appendingPathComponent(OfflinePhone.kitFile), encoding: .utf8)
+        XCTAssertFalse(file.contains("replacementToken"))
+        let reopened = OfflinePhone(directory: { directory }, prepare: { _ in }, open: { _ in r.core })
+        reopened.tillChanged(to: Offline.pairing)
+        await reopened.start()
+        XCTAssertNil(reopened.snapshot.kit)
+    }
+
+    func testOldKitReplyArrivingAfterReplacementCannotOverwriteNewKit() async {
+        actor DelayedKit: HTTPTransport {
+            let started: XCTestExpectation
+            var reply: CheckedContinuation<RawResponse, Never>?
+            init(started: XCTestExpectation) { self.started = started }
+            func send(_ req: HTTPRequest) async throws -> RawResponse {
+                await withCheckedContinuation { continuation in
+                    reply = continuation
+                    started.fulfill()
+                }
+            }
+            func finish(_ body: String) {
+                reply?.resume(returning: RawResponse(status: 200, body: Data(body.utf8)))
+                reply = nil
+            }
+        }
+
+        let r = Runner()
+        await r.ready()
+        let started = expectation(description: "Old pairing requested a kit")
+        let delayed = DelayedKit(started: started)
+        let oldClient = TillClient(pairing: { Offline.pairing }, transport: delayed)
+        let oldRefresh = Task {
+            await r.phone.refreshKit(client: oldClient, federationId: "fed1", pairing: Offline.pairing)
+        }
+        await fulfillment(of: [started], timeout: 5)
+        let newPairing = TillPairing(baseURL: Offline.base, token: "replacementToken")
+        r.phone.tillChanged(to: newPairing)
+        r.till.answer("/v1/offline/kit", 200, Offline.kit(id: "current"))
+        let newClient = TillClient(pairing: { newPairing }, transport: r.till)
+        let saved = await r.phone.refreshKit(client: newClient, federationId: "fed1", pairing: newPairing)
+        XCTAssertTrue(saved)
+        await delayed.finish(Offline.kit(id: "stale"))
+        let accepted = await oldRefresh.value
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(r.phone.snapshot.kit?.kitId, "current")
+    }
+
+    func testLegacyURLOnlyCacheRequiresFreshKit() async throws {
+        let r = Runner()
+        await r.ready()
+        let dir = try XCTUnwrap(r.phone.storeDirectory)
+        let legacy: [String: Any] = ["till": Offline.base, "answer": Offline.kit(), "fetched_at_ms": Offline.t0]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: dir.appendingPathComponent(OfflinePhone.kitFile))
+        let reopened = OfflinePhone(directory: { dir }, prepare: { _ in }, open: { _ in r.core })
+        reopened.tillChanged(to: Offline.pairing)
+        await reopened.start()
+        XCTAssertNil(reopened.snapshot.kit)
+        XCTAssertTrue(reopened.kitRefreshDue())
     }
 
     func testAStoreThatWillNotOpenTurnsOfflineOffAndSaysWhy() async {
@@ -1133,7 +1217,7 @@ final class OfflineFlowTests: XCTestCase {
         let r = Runner()
         await r.ready()
         let other = OfflinePhone(directory: { try XCTUnwrap(r.phone.storeDirectory) }, prepare: { _ in }, open: { _ in r.core }, clock: { Offline.t0 })
-        other.tillChanged(to: "http://10.0.0.9:9877")
+        other.tillChanged(to: TillPairing(baseURL: "http://10.0.0.9:9877", token: "tok"))
         await other.start()
         XCTAssertNil(other.snapshot.kit)
         let same = OfflinePhone(directory: { try XCTUnwrap(r.phone.storeDirectory) }, prepare: { _ in }, open: { _ in r.core }, clock: { Offline.t0 })

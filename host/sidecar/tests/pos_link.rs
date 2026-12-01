@@ -45,6 +45,9 @@ struct Fx {
 /// The test's card, shared between the wallet (for setup) and the phone (for the link).
 struct Shared(Arc<Mutex<SoftCard>>);
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.lock().unwrap().trusted_slot_keys()
+    }
     fn gen_key(&mut self, s: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.lock().unwrap().gen_key(s)
     }

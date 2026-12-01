@@ -187,25 +187,26 @@ export async function pollClaim(
   storage: DurableObjectStorage,
   claimId: string,
   body: Record<string, unknown> | null,
-  now: number,
+  clock = Date.now,
 ): Promise<{status: 'pending'} | {status: 'approved'; till_id: number; name: string; token: string}> {
   const secret = body?.poll_secret;
   if (!isHex(claimId, 16) || !isHex(secret, 32)) throw new NotFound('no claim');
   const presented = fromHex(await sha256Hex(secret));
-  const matches = (): ClaimRow | null => {
+  const matches = (now: number): ClaimRow | null => {
     sweepClaims(storage.sql, now);
     const c = storage.sql.exec('SELECT * FROM till_claims WHERE claim_id = ?', claimId).toArray()[0] as
       | ClaimRow
       | undefined;
     return c && constantTimeEqual(fromHex(String(c.poll_secret_hash)), presented) ? c : null;
   };
-  const seen = matches();
+  const seen = matches(clock());
   if (!seen) throw new NotFound('no claim');
   if (seen.approved_by === null) return {status: 'pending'};
   // Hashed outside the transaction (WebCrypto is async); checked again inside it.
   const minted = await newTillToken();
   return storage.transactionSync(() => {
-    const c = matches();
+    const now = clock();
+    const c = matches(now);
     if (!c) throw new NotFound('no claim');
     if (c.approved_by === null) return {status: 'pending' as const};
     const till = insertTill(storage.sql, Number(c.approved_by), String(c.name), minted, now);

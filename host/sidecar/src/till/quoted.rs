@@ -239,6 +239,7 @@ pub(super) async fn run(
     };
     let pk = match on_card(|| {
         cw.card = open_for(opener, Some(link))?;
+        fedimint_card_host_card::require_holder_pin(cw.card.as_mut())?;
         cw.card.get_pub(0)
     }) {
         Ok(pk) => pk,
@@ -292,7 +293,21 @@ pub(super) async fn run(
         cw.pin = Some(pin);
         let base = match ops {
             Some(o) => {
-                let attached = if recovering { o.attach_id(cw, &short).await } else { o.attach(cw).await };
+                let attached = if recovering {
+                    // Recovering skips card maintenance. Any resumed signing still requires
+                    // fresh proof for the original quote's full card identity and approved debit.
+                    async {
+                        o.check_cert_key(cw).await;
+                        let trust = cw.trusted_card()?;
+                        anyhow::ensure!(trust.slot0().to_string() == approval.quote.card, "wrong card for quote recovery");
+                        let operation = serde_json::to_vec(&("quote-recovery", &approval.quote.quote_id, debit))?;
+                        on_card(|| trust.prove_presence(cw.card.as_mut(), &operation))?;
+                        o.attach_matching(cw, &short, Some(&trust.identity())).await
+                    }
+                    .await
+                } else {
+                    o.attach(cw).await
+                };
                 match attached {
                     Ok(b) => Some(b),
                     Err(e) => return error_reply(&e),

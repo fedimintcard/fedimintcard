@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -110,6 +110,9 @@ impl TopupLightning for FakeLn {
 /// never-keyed slots (`unkeyed`, split keying), and every load, outcome and slot-keys post it was
 /// sent.
 struct FakeRegistry {
+    holder_pin_required: AtomicBool,
+    identity_version: AtomicUsize,
+    identity: String,
     mint_version: fedimint_card_sidecar::wallet::MintVersion,
     federation_id: String,
     keys: Vec<String>,
@@ -131,8 +134,11 @@ struct FakeRegistry {
 }
 
 impl FakeRegistry {
-    fn new(federation_id: String, keys: Vec<String>, free: usize) -> Self {
+    fn new(identity: String, federation_id: String, keys: Vec<String>, free: usize) -> Self {
         Self {
+            holder_pin_required: AtomicBool::new(false),
+            identity_version: AtomicUsize::new(1),
+            identity,
             mint_version: fedimint_card_sidecar::wallet::MintVersion::V1,
             federation_id,
             keys,
@@ -149,7 +155,7 @@ impl FakeRegistry {
     }
 }
 
-async fn slots(State(r): State<Arc<FakeRegistry>>, Path(_id): Path<String>) -> Json<Value> {
+async fn slots(State(r): State<Arc<FakeRegistry>>, Path(_id): Path<String>, headers: axum::http::HeaderMap) -> Json<Value> {
     let n = r.free.load(Ordering::SeqCst);
     let used: Vec<u64> = r
         .loads
@@ -163,7 +169,7 @@ async fn slots(State(r): State<Arc<FakeRegistry>>, Path(_id): Path<String>) -> J
     free.extend(r.keyed.lock().unwrap().iter().filter(|(s, _)| !used.contains(&(*s as u64))).map(|(s, k)| json!({"slot": s, "pubkey": k})));
     let unkeyed = r.unkeyed.lock().unwrap().clone();
     Json(
-        json!({"version": r.version.load(Ordering::SeqCst), "federation_id": r.federation_id, "mint_version": r.mint_version, "free": free, "unkeyed_slots": unkeyed}),
+        json!({"holder_pin_required":r.holder_pin_required.load(Ordering::SeqCst), "version": r.version.load(Ordering::SeqCst), "target_commitment": headers.get("X-Topup-Id").and_then(|v|v.to_str().ok()).map(|id| fedimint_card_sidecar::topup::target_commitment(id,&r.identity)), "identity_checked": headers.get("X-Card-Identity").and_then(|h| h.to_str().ok()) == Some(r.identity.as_str()), "federation_id": r.federation_id, "mint_version": r.mint_version, "free": free, "unkeyed_slots": unkeyed}),
     )
 }
 
@@ -244,6 +250,7 @@ fn sign_loaded(loads: &[Value], body: &Value) -> Vec<Value> {
 
 async fn serve_registry(r: Arc<FakeRegistry>) -> String {
     let app = axum::Router::new()
+        .route("/registry/cert-key", get(|State(r): State<Arc<FakeRegistry>>| async move { Json(json!({"key":fedimint_card_host_card::softkit::test_cert_key_hex(),"card_identity_version":r.identity_version.load(Ordering::SeqCst)})) }))
         .route("/cards/{id}/slots", get(slots))
         .route("/cards/{id}/load", post(load))
         .route("/cards/{id}/slot-keys", post(slot_keys))
@@ -308,7 +315,9 @@ async fn start(setup: Setup) -> anyhow::Result<(Fx, impl std::future::Future<Out
         fedimint_card_host_card::softkit::open_test_session(&mut *c)?;
     }
     let short_id = short_id_of(&keys[0]);
-    let registry = Arc::new(FakeRegistry::new(wallet.federation_id().to_string(), keys.iter().map(|k| k.to_string()).collect(), 7));
+    let identity = fedimint_card_host_card::softkit::test_trust(&mut *card.lock().unwrap())?.identity();
+    let registry =
+        Arc::new(FakeRegistry::new(identity, wallet.federation_id().to_string(), keys.iter().map(|k| k.to_string()).collect(), 7));
     let url = serve_registry(registry.clone()).await;
     let conn = match setup {
         Setup::Local => Conn::new(OpsState::Local, None),
@@ -584,10 +593,16 @@ async fn a_full_card_keeps_the_top_up_paid_until_it_has_room() -> anyhow::Result
 #[tokio::test(flavor = "multi_thread")]
 async fn a_top_up_for_a_card_fits_its_free_slots() -> anyhow::Result<()> {
     let (f, actor) = start(Setup::OnOps).await?;
-    let (addr, registry) = (f.addr, f.registry.clone());
+    let (addr, registry, ln) = (f.addr, f.registry.clone(), f.ln.clone());
     with_actor(actor, async move {
+        registry.holder_pin_required.store(true, Ordering::SeqCst);
+        let request = json!({"amount_msat": 100_000, "short_id": "0011aabb", "client_ref":"first-top-up"});
+        let (s, v) = create_quote(addr, request.clone()).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("holder_pin_required")), "{v}");
+        assert_eq!(ln.invoices.load(Ordering::SeqCst), 0, "the customer cannot pay before activation");
+        registry.holder_pin_required.store(false, Ordering::SeqCst);
         registry.free.store(2, Ordering::SeqCst);
-        let (s, v) = create_quote(addr, json!({"amount_msat": 100_000, "short_id": "0011aabb"})).await;
+        let (s, v) = create_quote(addr, request).await;
         assert_eq!(s, 200, "{v}");
         let amount = v["amount_msat"].as_u64().unwrap();
         assert!(amount.count_ones() <= 2, "{amount} needs more than 2 notes");
@@ -611,7 +626,7 @@ async fn waiting_top_ups_are_offered_to_their_card() -> anyhow::Result<()> {
     let (f, actor) = start(Setup::OnOps).await?;
     let (addr, ln, topups, card) = (f.addr, f.ln.clone(), f.topups.clone(), f.card.clone());
     with_actor(actor, async move {
-        let mine = "0011aabb";
+        let mine = f.short_id.as_str();
         let create = |body: Value| async move {
             let (s, v) = create_quote(addr, body).await;
             assert_eq!(s, 200, "{v}");
@@ -649,6 +664,27 @@ async fn waiting_top_ups_are_offered_to_their_card() -> anyhow::Result<()> {
         let (s, v) = call(addr, "GET", "/v1/topups/waiting?short_id=nothex!!", None, None).await;
         assert_eq!((s, v["error"].as_str()), (400, Some("bad_request")), "{v}");
 
+        // A paid top-up reserved for the other card remains paid after a wrong-card tap.
+        let (link, phone) = open_link(addr, card.clone()).await;
+        let (s, v) = call(addr, "POST", &format!("/v1/topup/{c}/load"), Some(&link), None).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("wrong_card")), "{v}");
+        phone.await.unwrap();
+        assert_eq!(topups.get(&c).unwrap().state, TopupState::Paid);
+        // Matching the short label still requires the originally committed full recipient.
+        let commitment = topups.get(&a).unwrap().target_commitment;
+        assert!(commitment.is_some());
+        topups.store.lock().unwrap().update(&a, |r| r.target_commitment = None).unwrap();
+        let (s, v) = call(addr, "POST", &format!("/v1/topup/{a}/load"), None, None).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("topup_review_required")), "{v}");
+        assert_eq!(topups.get(&a).unwrap().state, TopupState::Paid);
+
+        topups.store.lock().unwrap().update(&a, |r| r.target_commitment = Some("00".repeat(32))).unwrap();
+        let (link, phone) = open_link(addr, card.clone()).await;
+        let (s, v) = call(addr, "POST", &format!("/v1/topup/{a}/load"), Some(&link), None).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("wrong_card")), "{v}");
+        phone.await.unwrap();
+        assert_eq!(topups.get(&a).unwrap().state, TopupState::Paid);
+        topups.store.lock().unwrap().update(&a, |r| r.target_commitment = commitment).unwrap();
         // Loaded: no longer offered.
         let (link, _phone) = open_link(addr, card).await;
         let (s, v) = call(addr, "POST", &format!("/v1/topup/{a}/load"), Some(&link), None).await;
@@ -776,6 +812,7 @@ async fn a_restarted_till_watches_its_unpaid_invoices() -> anyhow::Result<()> {
             short_id: None,
             detail: None,
             for_card: None,
+            target_commitment: None,
         })?;
     }
     let mode = std::fs::metadata(TopupStore::path_in(dir.path()))?;
@@ -842,7 +879,13 @@ async fn holder_on(card: &mut SoftCard, funds: u64) -> anyhow::Result<(Federatio
     let wallet = Wallet::from_client(client).await?;
     let keys: Vec<String> = (0..card.slot_len()).map(|s| card.gen_key(s).map(|k| k.to_string())).collect::<anyhow::Result<_>>()?;
     let free = keys.len() - 1;
-    let registry = Arc::new(FakeRegistry::new(wallet.federation_id().to_string(), keys, free));
+    let identity = if card.version().is_current() {
+        fedimint_card_host_card::softkit::ready_for_pin(card)?;
+        fedimint_card_host_card::softkit::test_trust(card)?.identity()
+    } else {
+        String::new()
+    };
+    let registry = Arc::new(FakeRegistry::new(identity, wallet.federation_id().to_string(), keys, free));
     let url = serve_registry(registry).await;
     Ok((fed, wallet, url, tempfile::tempdir()?))
 }
@@ -885,77 +928,55 @@ fn card_key(card: &Mutex<SoftCard>, slot: u8) -> Option<String> {
     card.lock().unwrap().get_pub(slot).ok().map(|k| k.to_string())
 }
 
-/// A 32-slot card registered with keys for slots 0-7 only: the load's tap keys the shortfall plus
-/// `KEY_AHEAD` of the lowest unkeyed slots, records them in one post, and loads against the
-/// version that post answered. The next top-up fits the slots keyed ahead and keys nothing.
+/// Phone bridges may use provisioned slot keys; first registration needs a direct reader.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_top_up_load_keys_a_split_cards_slots_at_the_tap() -> anyhow::Result<()> {
+async fn a_phone_cannot_register_slot_keys_and_a_paid_load_can_resume() -> anyhow::Result<()> {
     let (f, actor) = start(Setup::OnOps).await?;
-    let (addr, ln, topups, registry, card) = (f.addr, f.ln.clone(), f.topups.clone(), f.registry.clone(), f.card.clone());
     with_actor(actor, async move {
+        let Fx { addr, ln, topups, registry, card, .. } = f;
         registry.free.store(1, Ordering::SeqCst);
         *registry.unkeyed.lock().unwrap() = (8..32).collect();
-        assert_eq!(card_key(&card, 8), None, "slot 8 is empty on the card");
-
         let (_, created) = create_quote(addr, json!({"amount_msat": 100_000})).await;
         let id = created["topup_id"].as_str().unwrap().to_owned();
         ln.settle(&op_of(&topups, &id), LnOutcome::Paid);
         until_state(addr, &id, "paid").await;
-        let (link, _phone) = open_link(addr, card.clone()).await;
+        let (link, phone) = open_link(addr, card.clone()).await;
+        let (s, v) = call(addr, "POST", &format!("/v1/topup/{id}/load"), Some(&link), None).await;
+        assert_eq!((s, v["error"].as_str()), (409, Some("card_full")), "{v}");
+        phone.await.unwrap();
+        assert_eq!(topups.get(&id).unwrap().state, TopupState::Paid);
+        assert!(registry.key_posts.lock().unwrap().is_empty());
+        assert!(registry.loads.lock().unwrap().is_empty());
+        assert_eq!(card_key(&card, 8), None);
+        registry.free.store(7, Ordering::SeqCst);
+        let (link, _phone) = open_link(addr, card).await;
         let (s, v) = call(addr, "POST", &format!("/v1/topup/{id}/load"), Some(&link), None).await;
         assert_eq!((s, v["state"].as_str()), (200, Some("loaded")), "{v}");
-
-        // Three notes, one free slot: 2 short, plus KEY_AHEAD.
-        let want = 2 + fedimint_card_sidecar::ops::KEY_AHEAD;
-        let posts = registry.key_posts.lock().unwrap().clone();
-        assert_eq!(posts.len(), 1, "one post for all the keys");
-        let keyed = registry.keyed.lock().unwrap().clone();
-        assert_eq!(keyed.iter().map(|(s, _)| *s).collect::<Vec<_>>(), (8..8 + want as u8).collect::<Vec<_>>());
-        for (slot, k) in &keyed {
-            assert_eq!(card_key(&card, *slot).as_deref(), Some(k.as_str()), "slot {slot}: the card's own key");
-        }
-        assert_eq!(card_key(&card, 8 + want as u8), None, "nothing keyed beyond the margin");
-        let loads = registry.loads.lock().unwrap().clone();
-        assert_eq!(loads[0]["version"], 2, "the load names the version the keys answered");
-        let slots: Vec<u64> = loads[0]["notes"].as_array().unwrap().iter().map(|n| n["slot"].as_u64().unwrap()).collect();
-        assert_eq!(slots, vec![1, 8, 9]);
-
-        // The next top-up fits the slots keyed ahead: no keying at that tap.
-        let (_, created) = create_quote(addr, json!({"amount_msat": 100_000})).await;
-        let id = created["topup_id"].as_str().unwrap().to_owned();
-        ln.settle(&op_of(&topups, &id), LnOutcome::Paid);
-        until_state(addr, &id, "paid").await;
-        let (link, _phone) = open_link(addr, card.clone()).await;
-        let (s, v) = call(addr, "POST", &format!("/v1/topup/{id}/load"), Some(&link), None).await;
-        assert_eq!((s, v["state"].as_str()), (200, Some("loaded")), "{v}");
-        assert_eq!(registry.key_posts.lock().unwrap().len(), 1, "no second keying");
     })
     .await;
     Ok(())
 }
 
-/// A top-up named for a split-keyed card counts its unkeyed slots as room, since the load's tap
-/// keys them; a card with neither free nor unkeyed slots is still refused before any invoice.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_top_up_for_a_split_card_counts_its_unkeyed_slots_as_room() -> anyhow::Result<()> {
+async fn targeted_invoices_count_only_registered_slots() -> anyhow::Result<()> {
     let (f, actor) = start(Setup::OnOps).await?;
-    let (addr, registry) = (f.addr, f.registry.clone());
     with_actor(actor, async move {
-        let create = |body: Value| async move { create_quote(addr, body).await };
-        registry.free.store(0, Ordering::SeqCst);
-        *registry.unkeyed.lock().unwrap() = (8..32).collect();
-        let (s, v) = create(json!({"amount_msat": 100_000, "short_id": "0011aabb"})).await;
-        assert_eq!((s, v["amount_msat"].as_u64()), (200, Some(100_352)), "three notes fit: {v}");
-
-        *registry.unkeyed.lock().unwrap() = vec![23];
-        let (s, v) = create(json!({"amount_msat": 100_000, "short_id": "0011aabb"})).await;
-        assert_eq!(s, 200, "{v}");
-        assert_eq!(v["amount_msat"].as_u64().unwrap().count_ones(), 1, "one unkeyed slot, one note: {v}");
-
-        registry.unkeyed.lock().unwrap().clear();
-        let (s, v) = create(json!({"amount_msat": 100_000, "short_id": "0011aabb"})).await;
+        f.registry.identity_version.store(0, Ordering::SeqCst);
+        for body in [json!({"amount_msat":100_000}), json!({"amount_msat":100_000,"short_id":f.short_id})] {
+            let (s, v) = create_quote(f.addr, body).await;
+            assert_eq!((s, v["error"].as_str()), (503, Some("registry_update_required")), "{v}");
+        }
+        assert_eq!(f.ln.invoices.load(Ordering::SeqCst), 0);
+        f.registry.identity_version.store(1, Ordering::SeqCst);
+        *f.registry.unkeyed.lock().unwrap() = (8..32).collect();
+        f.registry.free.store(0, Ordering::SeqCst);
+        let (s, v) = create_quote(f.addr, json!({"amount_msat":100_000,"short_id":f.short_id})).await;
         assert_eq!((s, v["error"].as_str()), (409, Some("card_full")), "{v}");
-        assert!(registry.key_posts.lock().unwrap().is_empty(), "making an invoice keys nothing");
+        assert_eq!(f.ln.invoices.load(Ordering::SeqCst), 0);
+        f.registry.free.store(1, Ordering::SeqCst);
+        let (s, v) = create_quote(f.addr, json!({"amount_msat":100_000,"short_id":f.short_id})).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["amount_msat"].as_u64().unwrap().count_ones(), 1);
     })
     .await;
     Ok(())
@@ -975,7 +996,7 @@ async fn a_top_up_counts_no_slot_from_24_up_as_room() -> anyhow::Result<()> {
         let (s, v) = create(json!({"amount_msat": 100_000, "short_id": "0011aabb"})).await;
         assert_eq!((s, v["error"].as_str()), (409, Some("card_full")), "{v}");
 
-        *registry.unkeyed.lock().unwrap() = (23..32).filter(|s| *s != 24 && *s != 25).collect();
+        registry.keyed.lock().unwrap().push((23, "k23".to_owned()));
         let (s, v) = create(json!({"amount_msat": 100_000, "short_id": "0011aabb"})).await;
         assert_eq!(s, 200, "{v}");
         assert_eq!(v["amount_msat"].as_u64().unwrap().count_ones(), 1, "slot 23 alone is room: {v}");
@@ -1112,39 +1133,20 @@ async fn a_claimed_receipt_survives_an_earlier_watchers_local_expiry() -> anyhow
     Ok(())
 }
 
-/// The registry does not answer the keys: the load is refused (nothing sent, the top-up stays
-/// paid), and the keys the tap made stay on the card. The next tap finds them with `GET_PUB`,
-/// records those same keys, and loads.
+/// A direct reader recovers its earlier generated keys if the first registry write failed.
 #[tokio::test(flavor = "multi_thread")]
-async fn keys_a_tap_made_but_never_recorded_are_recorded_by_the_next_tap() -> anyhow::Result<()> {
-    let (f, actor) = start(Setup::OnOps).await?;
-    let (addr, ln, topups, registry, card) = (f.addr, f.ln.clone(), f.topups.clone(), f.registry.clone(), f.card.clone());
-    with_actor(actor, async move {
-        registry.free.store(0, Ordering::SeqCst);
-        *registry.unkeyed.lock().unwrap() = (8..32).collect();
-        registry.fail_keys.store(1, Ordering::SeqCst);
-        let (_, created) = create_quote(addr, json!({"amount_msat": 100_000})).await;
-        let id = created["topup_id"].as_str().unwrap().to_owned();
-        ln.settle(&op_of(&topups, &id), LnOutcome::Paid);
-        until_state(addr, &id, "paid").await;
-
-        let (link, _phone) = open_link(addr, card.clone()).await;
-        let (s, v) = call(addr, "POST", &format!("/v1/topup/{id}/load"), Some(&link), None).await;
-        assert_eq!((s, v["error"].as_str()), (502, Some("ops_unreachable")), "{v}");
-        until_state(addr, &id, "paid").await;
-        assert!(registry.loads.lock().unwrap().is_empty(), "nothing was loaded");
-        assert!(registry.keyed.lock().unwrap().is_empty(), "nothing was recorded");
-        let want = 3 + fedimint_card_sidecar::ops::KEY_AHEAD;
-        let made: Vec<String> = (8..8 + want as u8).map(|s| card_key(&card, s).expect("keyed on the card")).collect();
-
-        let (link, _phone) = open_link(addr, card.clone()).await;
-        let (s, v) = call(addr, "POST", &format!("/v1/topup/{id}/load"), Some(&link), None).await;
-        assert_eq!((s, v["state"].as_str()), (200, Some("loaded")), "{v}");
-        let keyed: Vec<String> = registry.keyed.lock().unwrap().iter().map(|(_, k)| k.clone()).collect();
-        assert_eq!(keyed, made, "the keys the first tap made, not new ones");
-        assert_eq!(card_key(&card, 8 + want as u8), None);
-    })
-    .await;
+async fn a_direct_reader_retries_registration_with_the_same_keys() -> anyhow::Result<()> {
+    let mut card = SoftCard::v4();
+    let (_fed, wallet, registry, url, dir) = holder_on_split(&mut card, 60_000).await?;
+    registry.fail_keys.store(1, Ordering::SeqCst);
+    let till = OpsClient::new(&OpsConfig { url: url.clone(), token: "till_test".into() })?;
+    let loader = Loader::new(&wallet, &url, dir.path())?.with_keyer(till);
+    assert!(loader.load(&mut card, &[50_000_000]).await.is_err());
+    let key = card.get_pub(8)?;
+    assert!(registry.loads.lock().unwrap().is_empty());
+    assert!(registry.keyed.lock().unwrap().is_empty());
+    loader.load(&mut card, &[50_000_000]).await?;
+    assert!(registry.keyed.lock().unwrap().contains(&(8, key.to_string())));
     Ok(())
 }
 
@@ -1160,7 +1162,13 @@ async fn holder_on_split(
     fund(&client, Amount::from_sats(funds)).await?;
     let wallet = Wallet::from_client(client).await?;
     let keys: Vec<String> = (0..8).map(|s| card.gen_key(s).map(|k| k.to_string())).collect::<anyhow::Result<_>>()?;
-    let registry = Arc::new(FakeRegistry::new(wallet.federation_id().to_string(), keys, 7));
+    let identity = if card.version().is_current() {
+        fedimint_card_host_card::softkit::ready_for_pin(card)?;
+        fedimint_card_host_card::softkit::test_trust(card)?.identity()
+    } else {
+        String::new()
+    };
+    let registry = Arc::new(FakeRegistry::new(identity, wallet.federation_id().to_string(), keys, 7));
     *registry.unkeyed.lock().unwrap() = (8..card.slot_len()).collect();
     let url = serve_registry(registry.clone()).await;
     Ok((fed, wallet, registry, url, tempfile::tempdir()?))
@@ -1175,7 +1183,7 @@ async fn a_50k_load_onto_a_split_card_needs_a_till_to_key_it() -> anyhow::Result
     let err = Loader::new(&wallet, &url, dir.path())?.load(&mut card, &[50_000_000]).await.expect_err("seven keyed slots");
     let full = err.downcast_ref::<CardFull>().unwrap_or_else(|| panic!("{err:#}"));
     assert_eq!((full.free, full.needed, full.unkeyed), (7, 12, 16), "unkeyed 8-23; 24-31 hold no load");
-    assert!(full.to_string().contains("a till keys them"), "{full}");
+    assert!(full.to_string().contains("local till reader"), "{full}");
     assert!(registry.key_posts.lock().unwrap().is_empty());
 
     let till = OpsClient::new(&OpsConfig { url: url.clone(), token: "till_test".into() })?;

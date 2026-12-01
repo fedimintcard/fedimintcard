@@ -277,6 +277,9 @@ async fn same_ref_after_success_returns_the_identical_body() -> anyhow::Result<(
 /// A shared card that counts signatures: the number of times the card was asked to spend.
 struct CountCard(Rc<RefCell<SoftCard>>, Rc<Cell<u32>>);
 impl Card for CountCard {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, s: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(s)
     }
@@ -496,6 +499,9 @@ async fn failed_attempt_leaves_nothing_and_the_ref_can_be_retried() -> anyhow::R
 /// Mode: 0 normal, 1 armed, 2 down.
 struct LostAnswerCard(Rc<RefCell<SoftCard>>, Rc<Cell<u8>>);
 impl Card for LostAnswerCard {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, s: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(s)
     }
@@ -792,6 +798,9 @@ fn relay_failures_map_to_no_card_and_relay_unreachable() {
 /// A card shared with the test, whose signature takes a while.
 struct SlowCard(Rc<RefCell<SoftCard>>);
 impl Card for SlowCard {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, s: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(s)
     }
