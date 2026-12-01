@@ -743,12 +743,15 @@ impl CardWallet {
         self.finish_issue_submission().await?;
         self.require_current_card()?;
         on_card(|| fedimint_card_host_card::require_holder_pin(self.card.as_mut()))?;
-        ensure!(self.store.state.slot_pubkey(0).is_some(), "the local wallet has no registered card identity");
+        let notes: Vec<u64> = amounts.iter().flat_map(|a| plan::binary(*a)).collect();
+        ensure!(!notes.is_empty(), "nothing to top up");
+        if self.store.state.slot_pubkey(0).is_none() {
+            // Without a registered identity this wallet can use none of the card's slots.
+            return Err(plan::PlanError::NoFreeSlots { need: notes.len(), free: 0 }.into());
+        }
         let operation = serde_json::to_vec(&("local-topup", client_ref, amounts, self.wallet.federation_id().to_string()))?;
         self.verify_operation(&operation)?;
         self.recover_overwrites()?;
-        let notes: Vec<u64> = amounts.iter().flat_map(|a| plan::binary(*a)).collect();
-        ensure!(!notes.is_empty(), "nothing to top up");
         let m = self.wallet.min_denom();
         ensure!(notes.iter().all(|a| *a >= m), "topup amounts must be multiples of {m} msat (the federation's smallest economical note)");
         self.require_tiers(&notes)?;
