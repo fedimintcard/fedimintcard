@@ -315,10 +315,10 @@ pub async fn report(off: &Offline, ops: &Ops, keys: &crate::pool::TillKeys, shor
             Err(detail) => Some(format!("Signed payment retained for reconciliation: {detail}")),
         };
         if let Some(detail) = hold {
-            if c.detail.as_ref() != Some(&detail) {
-                if let Err(e) = off.queue.lock().unwrap().set(&c.txid, |entry| entry.detail = Some(detail.clone())) {
-                    sent.errors.push(format!("{}: {e:#}", c.txid));
-                }
+            if c.detail.as_ref() != Some(&detail)
+                && let Err(e) = off.queue.lock().unwrap().set(&c.txid, |entry| entry.detail = Some(detail.clone()))
+            {
+                sent.errors.push(format!("{}: {e:#}", c.txid));
             }
             sent.errors.push(format!("{}: {detail}", c.txid));
             continue;
