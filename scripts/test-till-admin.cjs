@@ -136,7 +136,7 @@ const qr = { text: 'disposable-example', qr_svg: '<svg xmlns="http://www.w3.org/
     assert.ok(await page.evaluate(() => [...document.fonts].some((font) => font.family === 'Figtree' && font.status === 'loaded')));
     await page.getByLabel('Till admin password').fill('wrong'); await submit('auth'); await see('Check your till admin password.');
     await page.getByLabel('Till admin password').fill('test-only-review'); await submit('auth');
-    await see('This till receives sales in this federation. Use Card 4.0 cards and a 4.0 registry.');
+    await see('This wallet receives sales in this federation. Use Card 4.0 or 4.1 cards with a 4.1 registry.');
     await page.getByLabel('Federation invite').fill('local-test-invite'); await submit('join'); await click('agree');
     await see('Joining federation…');
     assert.equal(await byId('setup').isVisible(), false);
