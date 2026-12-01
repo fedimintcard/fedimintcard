@@ -193,6 +193,9 @@ pub fn charge(card: &mut dyn Card, queue: &Mutex<Queue>, env: &Env, price: u64, 
         )
         .context(format!("applet {v}")));
     }
+    if v == fedimint_card_host_card::AppletVersion::V4_1 && !card.get_state()?.pin_set {
+        return Err(fedimint_card_host_card::StatusWord(fedimint_card_host_card::SW_NO_PIN_SET).into());
+    }
     let Some(cert_key) = env.cert_key else {
         bail!(OfflineError::NotReady(
             "no certificate key from the registry yet (a till fetches one while online, a phone gets it in its offline kit), so no card can be checked offline".into()

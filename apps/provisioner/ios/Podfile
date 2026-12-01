@@ -35,6 +35,15 @@ target 'FedimintProvisioner' do
     # Fix fmt consteval error with Xcode 26.4+ clang (fmt 11.0.2 fails in
     # C++20; the H1 build proved it). The same stanza flash-mobile carries.
     installer.pods_project.targets.each do |target|
+      # Older resource bundles declare iOS versions that recent Xcode releases
+      # no longer build. Raise only those targets to the app's minimum.
+      target.build_configurations.each do |config|
+        version = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+        minimum = min_ios_version_supported
+        if version && Gem::Version.correct?(version) && Gem::Version.new(version) < Gem::Version.new(minimum)
+          config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = minimum
+        end
+      end
       if target.name == 'fmt'
         target.build_configurations.each do |config|
           config.build_settings['CLANG_CXX_LANGUAGE_STANDARD'] = 'c++17'

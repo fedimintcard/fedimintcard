@@ -25,10 +25,12 @@
  * wallet that did submit and comes back late can still post the outcome while the slots are
  * untouched; once another load used one of them, it cannot.
  */
-import {bump, CHANGE_SLOT_MIN, heldChange, heldChangeSlots, repeatMatches, requireVersion, slotCount, unkeyedSlots, unsignedLive, versionOf} from './cards';
+import {sha256} from '@noble/hashes/sha2.js';
+import {bump, CHANGE_SLOT_MIN, heldChange, heldChangeSlots, registeredAttestation, repeatMatches, requireVersion, slotCount, unkeyedSlots, unsignedLive, versionOf} from './cards';
+import {closedReason, pinIsSet} from './resume';
 import type {CheckedNote} from './offline';
 import {RateLimited} from './auth';
-import {BadRequest, Conflict, isCount, isHex, isPositiveInt, NotFound, Unprocessable} from './http';
+import {BadRequest, Conflict, isCount, isHex, isPositiveInt, NotFound, toHex, Unprocessable} from './http';
 import {cardFederation, checkNotes, isTier, mintKeysFor} from './mint';
 
 type Sql = SqlStorage;
@@ -122,12 +124,17 @@ function spendIn(sql: Sql, shortId: string, now: number): void {
  * registered with 8 keys): nothing can be loaded into them until a till keys them at a tap.
  * Slots from `CHANGE_SLOT_MIN` up are never listed, free or unkeyed: they are kept for offline change.
  */
-export function freeSlots(sql: Sql, shortId: string) {
+export function freeSlots(sql: Sql, shortId: string, expectedIdentity: string | null = null, topupId: string | null = null) {
   const fed = cardFederation(sql, shortId);
   if (!fed) {
     throw new NotFound(`no card ${shortId}`);
   }
   const keys = currentKeys(sql, shortId);
+  const slot0 = keys.get(0);
+  const attest = registeredAttestation(sql, shortId);
+  const identity = slot0 && attest ? `${slot0}/${attest}` : null;
+  const commitment = topupId === null || !identity ? null :
+    toHex(sha256(new TextEncoder().encode(`fedimintcard/topup/v1/${topupId}/${identity}`)));
   const count = slotCount(sql, shortId);
   // A held change slot's key never carried a note, but the card holds another transaction's
   // change opening there (docs/OFFLINE-PROTOCOL.md § 7): a load would reuse the late change's nonce.
@@ -138,6 +145,8 @@ export function freeSlots(sql: Sql, shortId: string) {
     .map(([slot, pubkey]) => ({slot, pubkey}));
   return {
     version: versionOf(sql, shortId),
+    ...(commitment !== null ? {target_commitment: commitment} : {}),
+    ...(expectedIdentity !== null ? {identity_checked: expectedIdentity === identity} : {}),
     federation_id: fed.federation_id,
     ...(fed.mint_version === 'v2' ? {mint_version: 'v2'} : {}),
     slot_count: count,
@@ -175,6 +184,7 @@ function parseLoad(r: Record<string, unknown>, slots: number): {txid: string; no
   if (new Set(notes.map(n => n.slot)).size !== notes.length) {
     throw new BadRequest('notes name a slot twice');
   }
+  if (new Set(notes.map(n => n.nonce)).size !== notes.length) throw new BadRequest('notes name a nonce twice');
   if (new Set(notes.map(n => n.out_idx)).size !== notes.length) {
     throw new BadRequest('notes name an output twice');
   }
@@ -196,12 +206,22 @@ export function recordLoad(
   const load = parseLoad(r, slotCount(sql, shortId));
   const body = JSON.stringify(load.notes);
   return storage.transactionSync(() => {
+    if (closedReason(sql, shortId) || !pinIsSet(sql, shortId)) {
+      throw new Conflict('the card must be active with a PIN before loading it');
+    }
+    if (r.card_identity !== undefined) {
+      const slot0 = currentKeys(sql, shortId).get(0);
+      const attest = registeredAttestation(sql, shortId);
+      if (!slot0 || !attest || r.card_identity !== `${slot0}/${attest}`) {
+        throw new Conflict('the certified recipient changed before the load');
+      }
+    }
     const prior = sql.exec('SELECT * FROM holder_loads WHERE txid = ?', load.txid).toArray()[0] as LoadRow | undefined;
     if (prior) {
       if (prior.short_id === shortId && prior.body === body && prior.status === 'open') {
         return {version: versionOf(sql, shortId), replayed: true, expires_at: Number(prior.expires_at)};
       }
-      throw new Conflict(`load ${load.txid} is already recorded (${prior.status})`);
+      throw new Conflict('this load identifier is already in use');
     }
     requireVersion(sql, shortId, r.version);
     const open = sql.exec("SELECT txid FROM holder_loads WHERE short_id = ? AND status = 'open'", shortId).toArray();
@@ -297,6 +317,7 @@ export function recordLoadOutcome(
       if (typeof o !== 'object' || o === null || !isHex(o.nonce, 33) || !isHex(o.signature, 48)) {
         throw new BadRequest('each note needs nonce (33 bytes) and signature (48 bytes), hex');
       }
+      if (signatures.has(o.nonce)) throw new BadRequest('notes name a nonce twice');
       signatures.set(o.nonce, o.signature);
     }
   }
@@ -333,7 +354,10 @@ export function recordLoadOutcome(
     const sign = notes.map(n => ({slot: n.slot, nonce: n.nonce, amount_msat: n.amount_msat, signature: signatures.get(n.nonce)!}));
     if (load.status === 'expired') {
       const slots = currentKeys(sql, shortId);
+      const holds = heldChangeSlots(sql, shortId);
       for (const n of notes) {
+        const heldBy = holds.get(n.slot);
+        if (heldBy !== undefined) throw heldChange(shortId, n.slot, heldBy);
         if (slots.get(n.slot) === undefined || '02' + slots.get(n.slot) !== n.nonce || keyUsed(sql, shortId, n.nonce)) {
           throw new Conflict(`load ${String(r.txid)} expired and slot ${n.slot} has been used since`);
         }

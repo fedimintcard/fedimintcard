@@ -4,9 +4,9 @@
  *
  * A till reads the mint module's aggregate public key per note tier from the federation's client
  * config (`MintClientConfig::tbs_pks`) and posts them with the federation's name
- * (`POST /federations`). They are kept per operator and federation, first write wins: a
- * federation's keys never change, so a different set for the same federation is a 409, and a
- * till token cannot swap them after the fact. A card's notes are checked against the keys of
+ * (`POST /federations`). The operator must approve each federation's keys from an independent
+ * configuration before a till can confirm them. Conflicting pinned keys are refused.
+ * A card's notes are checked against the keys of
  * its batch's federation, under its operator.
  */
 import {BadRequest, Conflict, isHex, Unprocessable} from './http';
@@ -51,7 +51,8 @@ export function putMintKeys(
   federationId: string,
   raw: unknown,
   now: number,
-  version: MintVersion = 'v1',
+  version: MintVersion,
+  operatorApproval: boolean,
 ): boolean {
   const tiers = parseTiers(raw);
   const prior = sql
@@ -67,6 +68,9 @@ export function putMintKeys(
     if (!parsePublicKey(pk)) {
       throw new BadRequest(`the key of tier ${amount} is not a point of G2`);
     }
+  }
+  if (!operatorApproval) {
+    throw new Conflict('the operator must approve the keys from the federation’s own configuration first');
   }
   sql.exec(
     'INSERT INTO federation_keys (operator_id, federation_id, tbs_pks, updated_at, mint_version) VALUES (?, ?, ?, ?, ?)',

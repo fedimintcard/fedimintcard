@@ -100,7 +100,7 @@ impl std::fmt::Display for CardFull {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "card {} has {} free slot(s) and this load needs {}", self.short_id, self.free, self.needed)?;
         if self.unkeyed > 0 {
-            write!(f, " ({} more slot(s) have no key yet; a till keys them at a tap)", self.unkeyed)?;
+            write!(f, " ({} more slot(s) have no key yet; a local till reader can register them)", self.unkeyed)?;
         }
         Ok(())
     }
@@ -145,12 +145,24 @@ pub enum LoadCrash {
     AfterCommit,
 }
 
+#[derive(Debug)]
+pub struct WrongRecipient;
+impl std::fmt::Display for WrongRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this payment is reserved for another card")
+    }
+}
+impl std::error::Error for WrongRecipient {}
+
 pub struct Loader<'w> {
     wallet: &'w Wallet,
     ops: OpsClient,
     journal: PathBuf,
     tag: Option<String>,
     keep: bool,
+    recipient: Option<String>,
+    target_commitment: Option<String>,
+    recipient_attestation: Option<String>,
     /// A till's own registry client (with its token), for keying never-keyed slots.
     keyer: Option<OpsClient>,
     #[doc(hidden)]
@@ -166,6 +178,9 @@ impl<'w> Loader<'w> {
             journal: data_dir.join(JOURNAL_FILE),
             tag: None,
             keep: false,
+            recipient: None,
+            target_commitment: None,
+            recipient_attestation: None,
             keyer: None,
             crash: None,
         })
@@ -174,6 +189,19 @@ impl<'w> Loader<'w> {
     /// Mark this loader's loads with `tag` in the journal ([`PendingLoad::tag`]).
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag = Some(tag.into());
+        self
+    }
+
+    /// Bind this payment to its intended card before keying a slot or submitting value.
+    pub fn for_recipient(
+        mut self,
+        recipient: Option<String>,
+        target_commitment: Option<String>,
+        recipient_attestation: Option<String>,
+    ) -> Self {
+        self.recipient_attestation = recipient_attestation;
+        self.recipient = recipient;
+        self.target_commitment = target_commitment;
         self
     }
 
@@ -244,16 +272,45 @@ impl<'w> Loader<'w> {
         }
 
         // 1. The card and its free slots.
-        let slot0 = on_card(|| card.get_pub(0)).context("reading the card's slot 0 key")?;
+        let cert_key = self.ops.cert_key(crate::offline::PROBE_TIMEOUT).await?.ok_or(crate::glue::NoCertKey)?;
+        let cert_key = hex::decode(cert_key).context("decoding the registry certificate key")?;
+        let trust = on_card(|| fedimint_card_host_card::trust_card(card, &cert_key))?;
+        let slot0 = trust.slot0();
         let short_id = short_id_of(&slot0);
-        let mut free = self.ops.free_slots(&short_id).await.context("asking ops for the card's free slots")?;
+        if self.recipient.as_ref().is_some_and(|id| !id.eq_ignore_ascii_case(&short_id) && !id.eq_ignore_ascii_case(&slot0.to_string())) {
+            return Err(WrongRecipient.into());
+        }
+        if self.recipient_attestation.as_ref().is_some_and(|expected| expected != &hex::encode(trust.certificate().attest_key)) {
+            return Err(WrongRecipient.into());
+        }
+        if let Some(expected) = &self.target_commitment {
+            let id = self.tag.as_deref().context("targeted payment is missing its invoice id")?;
+            if &crate::topup::target_commitment(id, &trust.identity()) != expected {
+                return Err(WrongRecipient.into());
+            }
+        }
+        let mut free = self
+            .ops
+            .slots_for(&short_id, Some(("X-Card-Identity", &trust.identity())))
+            .await
+            .context("asking ops for the card's free slots")?;
+        if on_card(|| card.applet_version())? == fedimint_card_host_card::AppletVersion::V4_1 {
+            ensure!(
+                free.holder_pin_required == Some(false) && on_card(|| card.get_state())?.pin_set,
+                "activate the holder PIN before loading this card"
+            );
+        }
+        let operation = serde_json::to_vec(&("load", self.tag.as_deref(), amounts, &free.federation_id))?;
+        on_card(|| trust.prove_presence(card, &operation))?;
         let ours = self.wallet.federation_id().to_string();
         ensure!(free.mint_version == self.wallet.mint_version, "the registry mint version differs from this wallet");
         ensure!(free.federation_id == ours, "card {short_id} belongs to federation {}, and this wallet is in {ours}", free.federation_id);
-        if let Some(keyer) = &self.keyer {
+        if let Some(keyer) = &self.keyer
+            && card.trusted_slot_keys()
+        {
             let n = crate::ops::slots_to_key(notes.len(), free.free.len(), free.unkeyed_slots.len());
             if n > 0 && free.free.len() + n >= notes.len() {
-                let keyed = crate::ops::key_slots(card, keyer, &short_id, &free.unkeyed_slots[..n]).await?;
+                let keyed = crate::ops::key_slots(card, keyer, &trust, &short_id, &free.unkeyed_slots[..n]).await?;
                 free.version = keyed.answer.version;
                 free.unkeyed_slots = keyed.answer.unkeyed_slots.iter().copied().filter(|s| !is_change_slot(*s)).collect();
                 free.free.extend(keyed.keys.into_iter().map(|(slot, pubkey)| RemoteSlot { slot, pubkey }));
@@ -333,7 +390,7 @@ impl<'w> Loader<'w> {
 
         // 3. Journal, then ops; a refusal drops the build and nothing has left the wallet.
         self.update_journal(|l| l.push(pending.clone()))?;
-        let body = json!({"version": free.version, "txid": pending.txid, "notes": pending.notes});
+        let body = json!({"version": free.version, "txid": pending.txid, "notes": pending.notes, "card_identity":trust.identity()});
         if let Err(e) = self.ops.load(&short_id, &body).await {
             drop(dbtx);
             if !matches!(e, OpsError::Unreachable(_)) {
@@ -373,7 +430,8 @@ impl<'w> Loader<'w> {
                     })
                     .collect();
                 if on_card(|| card.applet_version()).is_ok_and(|v| v.sign_once())
-                    && let Err(e) = crate::glue::write_notes(card, &notes)
+                    && let Err(e) = on_card(|| trust.prove_presence(card, pending.txid.as_bytes()))
+                        .and_then(|()| crate::glue::write_notes(card, &notes))
                 {
                     tracing::warn!("load {}: the notes are live but not yet on the card: {e:#}", pending.txid);
                 }

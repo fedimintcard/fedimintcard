@@ -20,6 +20,38 @@ class TillClientTest {
     private val okCharge = """{"ok":true,"sale_id":3,"txid":"abcdef0123456789","price_msat":5000000,"received_msat":5000000,"overpaid_msat":0,"fees_msat":10,
         "inputs":[{"slot":0,"msat":4000000},{"slot":2,"msat":4000000}],"change":[{"slot":1,"msat":3000000}],"collection_pending":true,"warnings":["w"],"duration_ms":900}"""
 
+    @Test fun holderPINUsesScopedCardAndRefusesChangedRecipientOrTill() {
+        val f = Fake(raw(200, """{"ok":true,"short_id":"00001235","pin_set":true}"""))
+        val origin = "https://till.test"
+        val client = TillClient({ origin }, f) { "test" }
+        val binding = HolderPINBinding("00001234", true, origin, "a".repeat(64))
+        val pin = Pin("0123".toCharArray())
+        assertEquals(HolderPINReply.Uncertain, client.holderPIN(binding, null, pin, "fresh"))
+        assertTrue(pin.isWiped)
+        assertEquals("$origin/v1/card/first-pin", f.url)
+        val fields = org.json.JSONObject(f.body!!)
+        assertEquals("0123", fields.getString("new_pin")); assertEquals("00001234", fields.getString("short_id"))
+        assertFalse(fields.has("old_pin"))
+        f.url = ""
+        assertTrue(client.holderPIN(binding.copy(till = "https://other.test"), null, Pin("5678".toCharArray()), "fresh") is HolderPINReply.Declined)
+        assertEquals("", f.url)
+    }
+
+    @Test fun firstPINExplainsAMissingOrRejectedTillHeader() {
+        val till = "https://till.test"
+        val binding = HolderPINBinding("00001234", true, till, null)
+        for (code in listOf("header_required", "header_rejected")) {
+            val transport = Fake(raw(503, """{"ok":false,"error":"$code"}"""))
+            val reply = TillClient({ till }, transport) { "test" }.holderPIN(binding, null, Pin("0123".toCharArray()), "fresh")
+            assertEquals(HolderPINReply.Declined("Till needs a current Bitcoin header. Try again when the till is online."), reply)
+        }
+    }
+
+    @Test fun rejectsConflictingHolderPolicyAndReadsOlderBalances() {
+        assertNull((parseCardBalance(200, """{"ok":true,"live_msat":1234}""") as BalanceResult.Read).balance.holderPIN)
+        assertTrue(parseCardBalance(200, """{"ok":true,"short_id":"abcdef01","card_version":"4.0","holder_pin_required":true}""") is BalanceResult.Failed)
+    }
+
     @Test fun statusOk() {
         val f = Fake(raw(200, """{"federation_id":"ab","federation_name":null,"wallet_balance_msat":42,"card_relay_ok":true,"busy":false}"""))
         val r = client(f).status() as TillResult.Ok

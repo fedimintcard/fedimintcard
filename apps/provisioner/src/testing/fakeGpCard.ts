@@ -976,6 +976,11 @@ export class FakeGpCard {
         const n = a.now ?? 0;
         return ok([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
       }
+      case 0x46:
+        if (this.appletVersion[1] !== 1 || !a.registryKey) {
+          return sw(0x6985);
+        }
+        return ok([2 | (a.registryKey[64] & 1), ...a.registryKey.slice(1, 33)]);
       case 0x34:
         if (this.stateLength < 59) {
           return sw(0x6d00);

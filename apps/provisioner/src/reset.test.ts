@@ -1,3 +1,10 @@
+// These regression cases exercise the issued 4.0 firmware. The simulated chip
+// runs that version regardless of the bytes sent to its fake card manager.
+jest.mock('./cardkit', () => {
+  const kit = jest.requireActual<typeof import('./cardkit')>('./cardkit');
+  return {...kit, FEDIMINT_PLAN: kit.fedimintPlan({...kit.FEDIMINT_LOAD_FILE, appletMinor: 0})};
+});
+
 import {FACTORY_KEYS, fromHex} from './cardkit';
 import {NEEDS_CERT_KEY, NOT_GENUINE} from './sealedPin';
 import {otherCertify, TEST_CERT_KEY} from './testing/sealedCard';

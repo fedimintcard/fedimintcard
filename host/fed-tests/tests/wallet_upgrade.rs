@@ -359,7 +359,9 @@ async fn v2_payout_recovers_the_export_after_making_change_and_settles_each_recl
         ensure!(wallet.balance_msat().await? == initial);
         let face = largest.amount().msats / 2;
         let tags = ["fedimintcard-payout:fixture-1".to_owned(), "fedimintcard-payout-reclaim:fixture-1".to_owned()];
-        let (notes, amount) = export_tagged(&wallet, face, &tags[0]).await?;
+        let export = export_tagged(&wallet, face, &tags[0]).await?;
+        let notes = export.notes;
+        let amount = export.amount_msat;
         ensure!(amount == face);
         let page = wallet.client.operation_log().paginate_operations_rev(10, None).await;
         ensure!(
@@ -373,7 +375,7 @@ async fn v2_payout_recovers_the_export_after_making_change_and_settles_each_recl
         wait_balance(&wallet, initial - face).await?;
         let found = find_tagged(&wallet, &tags).await?;
         ensure!(found.len() == 1);
-        ensure!(found.get(&tags[0]) == Some(&Tagged::Export { notes: notes.clone() }));
+        ensure!(found.get(&tags[0]) == Some(&Tagged::Export { notes: notes.clone(), operation_id: export.operation_id.clone() }));
         let ReclaimStart::Started(op) = reclaim_start(&wallet, &notes, &tags[1]).await? else {
             anyhow::bail!("first reclaim was not started")
         };
@@ -386,7 +388,7 @@ async fn v2_payout_recovers_the_export_after_making_change_and_settles_each_recl
         ensure!(wallet.balance_msat().await? == initial);
 
         // Notes the recipient already redeemed cannot be reclaimed by this till.
-        let (taken, _) = export_tagged(&wallet, face, "fedimintcard-payout:fixture-2").await?;
+        let taken = export_tagged(&wallet, face, "fedimintcard-payout:fixture-2").await?.notes;
         let recipient_dir = tempfile::tempdir()?;
         let recipient = Wallet::join(recipient_dir.path(), &invite).await?;
         recipient.import(&taken).await?;

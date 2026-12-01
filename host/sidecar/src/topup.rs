@@ -152,6 +152,9 @@ pub struct TopupRec {
     /// without it, which any card may take (docs/TOPUP.md § Waiting top-ups).
     #[serde(default)]
     pub for_card: Option<String>,
+    /// Per-invoice digest of the registered full key. Records written before 4.1 omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_commitment: Option<String>,
 }
 
 impl TopupRec {
@@ -395,13 +398,33 @@ impl TopupLightning for WalletLightning {
 pub struct Topups {
     pub store: Mutex<TopupStore>,
     pub ln: Arc<dyn TopupLightning>,
+    watchers: Mutex<Option<tokio::task::JoinSet<()>>>,
     /// Serialises `POST /v1/topup`, so a repeated `client_ref` never makes two invoices.
     pub create: tokio::sync::Mutex<()>,
 }
 
 impl Topups {
     pub fn new(store: TopupStore, ln: Arc<dyn TopupLightning>) -> Arc<Self> {
-        Arc::new(Self { store: Mutex::new(store), ln, create: tokio::sync::Mutex::new(()) })
+        Arc::new(Self {
+            store: Mutex::new(store),
+            ln,
+            watchers: Mutex::new(Some(tokio::task::JoinSet::new())),
+            create: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn spawn_watcher(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
+        if let Some(tasks) = self.watchers.lock().unwrap().as_mut() {
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(job);
+        }
+    }
+
+    pub(crate) async fn stop_watchers(&self) {
+        let tasks = self.watchers.lock().unwrap().take();
+        if let Some(mut tasks) = tasks {
+            tasks.shutdown().await;
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<TopupRec> {
@@ -423,7 +446,7 @@ impl Topups {
             }
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        self.spawn_watcher(async move {
             for id in account {
                 me.reconcile(&id).await;
             }
@@ -441,7 +464,7 @@ impl Topups {
     pub fn watch(self: &Arc<Self>, t: &TopupRec) {
         let me = self.clone();
         let (id, op, expiry) = (t.topup_id.clone(), t.operation_id.clone(), t.expires_at_ms);
-        tokio::spawn(async move {
+        self.spawn_watcher(async move {
             let mut retry = 2;
             loop {
                 let (state, detail) = match me.ln.wait(op.clone(), expiry).await {
@@ -519,6 +542,12 @@ impl Topups {
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The registry computes the same binding from the registered slot-zero and attestation keys.
+pub fn target_commitment(topup_id: &str, identity: &str) -> String {
+    use fedimint_core::bitcoin::hashes::{Hash as _, sha256};
+    sha256::Hash::hash(format!("fedimintcard/topup/v1/{topup_id}/{identity}").as_bytes()).to_string()
 }
 
 /// A new top-up id: 16 hex characters.

@@ -680,7 +680,7 @@ struct ReceiveReq {
 
 /// The POS token as a bearer, from every peer: this route moves value into the till, as the Flash
 /// routes do, so the loopback exemption of the sales routes does not apply.
-fn pos_bearer(h: &TillHandle, headers: &HeaderMap) -> Option<Reply> {
+pub(crate) fn pos_bearer(h: &TillHandle, headers: &HeaderMap) -> Option<Reply> {
     let given = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| s.strip_prefix("Bearer ")).map(str::trim);
     match (h.pos_auth().token.as_deref(), given) {
         (Some(t), Some(g)) if crate::pos::token_eq(g.as_bytes(), t.as_bytes()) => None,

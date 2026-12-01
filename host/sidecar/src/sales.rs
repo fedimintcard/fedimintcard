@@ -186,10 +186,14 @@ impl SalesStore {
     /// Change the sale of `txid` (an offline sale settling, or found double spent) and save.
     pub fn update(&mut self, txid: &str, f: impl FnOnce(&mut SaleRec)) -> Result<Option<SaleRec>> {
         let Some(r) = self.file.sales.iter_mut().find(|s| s.txid == txid) else { return Ok(None) };
+        let previous = r.clone();
         f(r);
-        let r = r.clone();
-        self.save()?;
-        Ok(Some(r))
+        let updated = r.clone();
+        if let Err(e) = self.save() {
+            *self.file.sales.iter_mut().find(|s| s.txid == txid).expect("sale remains present") = previous;
+            return Err(e);
+        }
+        Ok(Some(updated))
     }
 
     fn commit(&mut self, mut rec: SaleRec) -> Result<SaleRec> {

@@ -6,9 +6,9 @@ import {bls12_381} from '@noble/curves/bls12-381.js';
 import {p256} from '@noble/curves/nist.js';
 
 import {decrypt} from '../src/backup';
-import {STRANDED_GRACE_MS} from '../src/cards';
+import {openStrandings, STRANDED_GRACE_MS} from '../src/cards';
 import {fromHex, toHex} from '../src/http';
-import {derToRaw, noteMessage, rawToDer, releaseMessage, strandingOpen} from '../src/offline';
+import {derToRaw, noteMessage, rawToDer, releaseMessage, strandingEvidence, strandingOpen} from '../src/offline';
 import {messageOf} from '../src/tbs';
 
 /**
@@ -62,6 +62,8 @@ async function signIn(name = 'operator'): Promise<string> {
 async function newTill(token: string, name = 'front desk') {
   const res = await post('/tills', token, {name});
   const till = (await res.json()) as {till_id: number; token: string};
+  expect((await post('/registry/federation-keys', token, {federation_id: FED, mint_version: 'v1', tbs_pks: TBS_PKS})).status).toBe(200);
+  expect((await call('PUT', `/tills/${till.till_id}/slot-key-access`, token, {enabled: true})).status).toBe(200);
   expect((await post('/federations', till.token, {federation_id: FED, tbs_pks: TBS_PKS})).status).toBe(200);
   return till;
 }
@@ -164,12 +166,13 @@ describe('POST /registry/cards/:id/attestation', () => {
 
   it('covers both parities of y in the compressed key', async () => {
     const token = await signIn();
-    const shortId = await cardWithNote(token);
     const seen = new Set<number>();
     for (let i = 0; i < 40 && seen.size < 2; i += 1) {
       const attest = await attestKey();
-      // No notes would block a replacement; clear them so keys can be swapped freely.
-      await hook('/test/reset-notes');
+      const shortId = (0x13c40000 + i).toString(16);
+      const batch = await post('/registry/batches', token, {federation_id: FED, count: 1, pin_policy: 'batch', load_sha256: SHA});
+      const batchId = (await batch.json() as {batch: {batch_id: number}}).batch.batch_id;
+      expect((await post('/registry/cards', token, {short_id: shortId, batch_id: batchId, installed_at: Date.now(), load_sha256: SHA, pin_set: true, pin_policy: 'batch', notes_issued: 0, slot_pubkeys: slots(shortId)})).status).toBe(200);
       const res = await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: attest});
       expect(res.status).toBe(200);
       const cert = fromHex(((await res.json()) as {cert: string}).cert);
@@ -188,7 +191,7 @@ describe('POST /registry/cards/:id/attestation', () => {
     expect(again.cert).toBe(first.cert);
   });
 
-  it('refuses a different key while the card holds live notes, allows it when it holds none', async () => {
+  it('keeps its original identity after a card spends its last note', async () => {
     const token = await signIn();
     const shortId = await cardWithNote(token);
     const a = await attestKey();
@@ -200,8 +203,7 @@ describe('POST /registry/cards/:id/attestation', () => {
     expect(((await (await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: a})).json()) as {cert: string}).cert).toBe(first.cert);
     await hook('/test/reset-notes');
     const replaced = await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: b});
-    expect(replaced.status).toBe(200);
-    expect(((await replaced.json()) as {cert: string}).cert).not.toBe(first.cert);
+    expect(replaced.status).toBe(409);
   });
 
   it('refuses a pending note like a live one', async () => {
@@ -259,10 +261,10 @@ describe('POST /registry/cards/:id/attestation', () => {
       const {cert} = (await (await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: attest, slot0: slots(shortId)[0]})).json()) as {cert: string};
       const other = slots(shortId);
       other[0] = key(9, shortId);
-      expect((await register(token, await batchOf(token), shortId, other)).status).toBe(200);
-      const fresh = (await (await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: attest})).json()) as {cert: string};
-      expect(fresh.cert).not.toBe(cert);
-      expect(fresh.cert.slice(2, 66)).toBe(other[0]);
+      expect((await register(token, await batchOf(token), shortId, other)).status).toBe(409);
+      expect((await register(token, await batchOf(token), shortId)).status).toBe(200);
+      const stored = await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: attest});
+      expect(await stored.json()).toMatchObject({cert});
     });
 
     it('refuses a slot 0 that is not the short id’s, a missing one, and another operator’s set-up', async () => {
@@ -423,6 +425,110 @@ describe('POST /cards/:id/offline-charges', () => {
     // One report row per txid, not per attempt.
     const reports = ((await (await get('/registry/offline-reports', token)).json()) as {reports: unknown[]}).reports;
     expect(reports.length).toBe(2);
+  });
+
+  it('binds accepted and refused receipts to the original till and exact signed payment', async () => {
+    const operator = await signIn();
+    const till = await newTill(operator, 'merchant one');
+    const other = await newTill(operator, 'merchant two');
+    const id = await cardWithNote(operator);
+    const route = `/cards/${id}/offline-charges`;
+    const accepted = charge();
+    const refused = charge({txid: txid(8), client_ref: 'second', change: []});
+    expect((await post(route, till.token, accepted)).status).toBe(200);
+    expect((await post(route, till.token, refused)).status).toBe(409);
+    for (const original of [accepted, refused]) {
+      for (const [bearer, body] of [[other.token, original], [till.token, {...original, signed_hex: '00'}]] as const) {
+        const different = await post(route, bearer, body);
+        expect(different.status).toBe(503);
+        expect(await different.json()).toMatchObject({reason: 'this report differs from the original offline payment'});
+      }
+    }
+    // The released schema recorded the accepted transaction and signing timestamp, but
+    // refused reports lacked the signed transaction and original change keys.
+    await runInDurableObject(stub(), (_, st) => {
+      st.storage.sql.exec("UPDATE offline_reports SET detail=json_remove(detail,'$.receipt','$.release_keys','$.release_required')");
+    });
+    expect((await post(route, till.token, accepted)).status).toBe(200);
+    expect((await post(route, till.token, {...accepted, signed_at: accepted.signed_at + 1})).status).toBe(503);
+    const legacyRefusal = await post(route, till.token, refused);
+    expect(legacyRefusal.status).toBe(503);
+    expect(await legacyRefusal.json()).toMatchObject({reason: 'this historical offline report needs reconciliation'});
+  });
+
+  it('resumes individual signed receipts on an operator-designated replacement after encrypted restore', async () => {
+    const operator = await signIn();
+    const first = await newTill(operator);
+    const card = await cardWithNote(operator);
+    const report = `/cards/${card}/offline-charges`;
+    const paid = charge();
+    const refused = charge({txid: txid(8), client_ref: 'unsettled change'});
+    expect((await post(report, first.token, paid)).status).toBe(200);
+    await hook('/test/cert-key', {off: true});
+    expect((await post(report, first.token, refused)).status).toBe(503);
+    const backup = await stub().fetch('https://registry.internal/internal/backup', {method: 'POST'});
+    const {key} = await backup.json() as {key: string};
+    let snap = await decrypt(await (await env.BACKUPS!.get(key))!.text(), BACKUP_IDENTITY);
+
+    let restored = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+    const {restoreSnapshot} = await import('../scripts/restore-snapshot');
+    const {applySetup} = await import('../src/auth');
+    const password = 'local replacement merchant credential';
+    const importArchive = () => runInDurableObject(restored, async (_, st) => {
+      st.storage.sql.exec('DELETE FROM operators');
+      st.storage.sql.exec('DELETE FROM operator_setup_commands');
+      restoreSnapshot(st.storage, snap);
+      await applySetup(st.storage, JSON.stringify({action: 'recover', nonce: 'recover-report-qualification', name: 'operator', password}), Date.now());
+    });
+    await importArchive();
+    const send = (path: string, body: unknown, credential?: string) => restored.fetch('https://registry.internal' + path, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: {'Content-Type': 'application/json', ...(credential ? {Authorization: 'Bearer ' + credential} : {})},
+    });
+    const pair = async () => {
+      const session = await send('/auth/operator/session', {name: 'operator', password});
+      const {token} = await session.json() as {token: string};
+      const response = await send('/tills', {name: 'replacement'}, token);
+      expect(response.status).toBe(200);
+      return {token, replacement: await response.json() as {till_id: number; token: string}};
+    };
+    let {token, replacement} = await pair();
+    const approve = (id: string) => ({short_id: card, txid: id, original_till: first.till_id, replacement_till: replacement.till_id});
+    const recovery = '/registry/offline-reports/recover';
+    expect((await send(report, refused, first.token)).status).toBe(401);
+    expect((await send(report, refused, replacement.token)).status).toBe(503);
+    expect((await send(recovery, approve(refused.txid), replacement.token)).status).toBe(403);
+    expect((await send(recovery, approve(refused.txid), token)).status).toBe(200);
+    expect((await send(report, {...refused, signed_hex: '00'}, replacement.token)).status).toBe(503);
+    // A second full recovery needs a new pairing and a fresh grant for the same original receipt.
+    const secondBackup = await restored.fetch('https://registry.internal/internal/backup', {method: 'POST'});
+    const secondKey = (await secondBackup.json() as {key: string}).key;
+    snap = await decrypt(await (await env.BACKUPS!.get(secondKey))!.text(), BACKUP_IDENTITY);
+    restored = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+    await importArchive();
+    expect((await send(report, refused, replacement.token)).status).toBe(401);
+    ({token, replacement} = await pair());
+    expect((await send(report, refused, replacement.token)).status).toBe(503);
+    expect((await send(recovery, approve(refused.txid), token)).status).toBe(200);
+    const result = await send(report, refused, replacement.token);
+    expect(result.status).toBe(409);
+    expect(await result.json()).toMatchObject({reason: 'double_spend'});
+    expect((await send(report, paid, replacement.token)).status).toBe(503);
+    expect((await send(recovery, approve(paid.txid), token)).status).toBe(200);
+    expect((await send(report, paid, replacement.token)).status).toBe(200);
+    const blocked = await restored.fetch(`https://registry.internal/tills/${first.till_id}`, {
+      method: 'DELETE', headers: {Authorization: 'Bearer ' + token},
+    });
+    expect(blocked.status).toBe(200);
+    expect((await send(report, paid, replacement.token)).status).toBe(503);
+    expect((await send(recovery, approve(paid.txid), token)).status).toBe(404);
+    const {snapshot} = await import('../src/backup');
+    await runInDurableObject(restored, (_, st) => {
+      const archived = snapshot(st.storage, Date.now()).tables.tills!;
+      expect(archived.find(t => t.till_id === first.till_id)?.restore_receipts).toBe(0);
+      expect(st.storage.sql.exec('SELECT slot FROM releases WHERE short_id=? AND txid=?', card, refused.txid).toArray()).toEqual([{slot: 1}]);
+      expect(st.storage.sql.exec('SELECT COUNT(*) AS n FROM offline_reports WHERE till_id=?', first.till_id).one().n).toBe(2);
+    });
   });
 
   it('is then resolved by /outcome: accepted spends the inputs and makes the change live', async () => {
@@ -715,20 +821,46 @@ describe('releases (docs/OFFLINE-PROTOCOL.md § 6)', () => {
     expect(await releasesOf(till.token, shortId)).toEqual([]);
   });
 
-  it('a rejected offline charge: its inputs are live again, with releases for input and change', async () => {
+  it('completes the missing release in a legacy rejected charge and keeps its existing signature', async () => {
+    const token = await signIn();
+    const till = await newTill(token);
+    const shortId = await cardWithNote(token);
+    const input = '02' + slots(shortId)[2]!;
+    const change = '02' + slots(shortId)[3]!;
+    await hook('/test/note', {short_id: shortId, nonce: input, slot: 2, amount_msat: 1_024_000, signature: 'c'.repeat(96)});
+    const charge = online({
+      inputs: [input],
+      change: [{slot: 3, amount_msat: 24_000, nonce: change, blinding_key: 'e'.repeat(64), out_idx: 1}],
+    });
+    const route = `/cards/${shortId}/rejection`;
+    const rejected = {txid: charge.txid, accepted: false};
+    expect((await post(`/cards/${shortId}/intent`, till.token, charge)).status).toBe(200);
+    expect((await post(route, till.token, rejected)).status).toBe(200);
+    const original = await releasesOf(till.token, shortId);
+    // A historical snapshot has the original outcome shape and one stored signature.
+    await runInDurableObject(stub(), (_instance, st) => {
+      const sql = st.storage.sql;
+      sql.exec('UPDATE card_txs SET outcome = ? WHERE txid = ?', JSON.stringify({accepted: false, change: []}), charge.txid);
+      sql.exec('DELETE FROM releases WHERE short_id = ? AND txid = ? AND slot = 3', shortId, charge.txid);
+    });
+    expect((await post(route, till.token, rejected)).status).toBe(200);
+    const restored = await releasesOf(till.token, shortId);
+    expect(restored.map(r => r.slot)).toEqual([2, 3]);
+    expect(restored[0]).toEqual(original[0]);
+    await expectSigned(shortId, restored);
+  });
+
+  it('keeps the signed offline charge open and issues no releases on a reported rejection', async () => {
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await cardWithNote(token);
     expect((await post(`/cards/${shortId}/offline-charges`, till.token, charge())).status).toBe(200);
-    expect((await post(`/cards/${shortId}/outcome`, till.token, {txid: txid(7), accepted: false})).status).toBe(200);
-    const notes = (await state(till.token, shortId)).notes;
-    expect(notes.find(n => n.nonce === nonce(1))?.status).toBe('live');
-    expect(notes.find(n => n.nonce === nonce(2))).toBeUndefined(); // dead, and not on a slot's key
-    const rels = await releasesOf(till.token, shortId);
-    expect(rels.map(r => [r.slot, r.txid])).toEqual([[0, txid(7)], [1, txid(7)]]);
-    await expectSigned(shortId, rels);
-    // The note is live: a new charge may spend it.
-    expect((await post(`/cards/${shortId}/intent`, till.token, online({version: 2}))).status).toBe(200);
+    const before = await state(till.token, shortId);
+    expect((await post(`/cards/${shortId}/rejection`, till.token, {
+      txid: txid(7), accepted: false, observed_signed_hex: charge().signed_hex,
+    })).status).toBe(409);
+    expect(await state(till.token, shortId)).toEqual(before);
+    expect(await releasesOf(till.token, shortId)).toEqual([]);
   });
 
   it('an offline double spend: releases for the change slots it named only, once', async () => {
@@ -764,23 +896,47 @@ describe('releases (docs/OFFLINE-PROTOCOL.md § 6)', () => {
     const renew = {version: 2, old_pubkey: slots(shortId)[3], pubkey: key(0x33)};
     expect((await call('PUT', `/cards/${shortId}/slots/3`, till.token, renew)).status).toBe(200);
     expect((await releasesOf(till.token, shortId)).map(r => r.slot)).toEqual([0]);
+    expect((await post(`/cards/${shortId}/rejection`, till.token, {txid: txid(9), accepted: false})).status).toBe(200);
+    expect((await releasesOf(till.token, shortId)).map(r => r.slot)).toEqual([0]);
     const reset = {short_id: shortId, chip: 'cplc-v1:' + '4'.repeat(24), gp_key_version: 1, manager_keys: 'factory', package: 'absent', verified_at: 1_770_000_000_000};
     expect((await post(`/registry/cards/${shortId}/reset`, token, reset)).status).toBe(200);
     expect(await releasesOf(token, shortId)).toEqual([]);
   });
 
-  it('without CERT_SIGNING_KEY the outcome and the refusal stand, with no release', async () => {
+  it('confirms a rejected charge only after its required releases are recorded', async () => {
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await cardWithNote(token);
     await hook('/test/cert-key', {off: true});
     expect((await post(`/cards/${shortId}/intent`, till.token, online())).status).toBe(200);
-    expect((await post(`/cards/${shortId}/outcome`, till.token, {txid: txid(9), accepted: false})).status).toBe(200);
+    const rejected = {txid: txid(9), accepted: false};
+    const route = `/cards/${shortId}/rejection`;
+    expect((await post(route, till.token, rejected)).status).toBe(503);
     expect((await state(till.token, shortId)).open_txs).toEqual([]);
     await hook('/test/note', {short_id: shortId, nonce: nonce(20), slot: 6, amount_msat: 1_024_000, signature: 'c'.repeat(96)});
     expect((await post(`/cards/${shortId}/offline-charges`, till.token, charge({txid: txid(11), inputs: [nonce(20)]}))).status).toBe(200);
-    expect((await post(`/cards/${shortId}/offline-charges`, till.token, charge({txid: txid(12), client_ref: 'x', inputs: [nonce(20)]}))).status).toBe(409);
+    const refusal = charge({txid: txid(12), client_ref: 'x', inputs: [nonce(20)]});
+    const reportRoute = `/cards/${shortId}/offline-charges`;
+    expect((await post(reportRoute, till.token, refusal)).status).toBe(503);
     expect(await releasesOf(till.token, shortId)).toEqual([]);
+
+    await hook('/test/cert-key', {off: false});
+    const resumed = await post(route, till.token, rejected);
+    expect(resumed.status).toBe(200);
+    expect(await resumed.json()).toMatchObject({ok: true, replayed: true});
+    const releases = await releasesOf(till.token, shortId);
+    expect(releases.map(r => r.slot)).toEqual([0, 3]);
+    await expectSigned(shortId, releases);
+    await hook('/test/cert-key', {off: true});
+    expect((await post(route, till.token, rejected)).status).toBe(200);
+    expect(await releasesOf(till.token, shortId)).toEqual(releases);
+    await hook('/test/cert-key', {off: false});
+    expect((await post(reportRoute, till.token, refusal)).status).toBe(409);
+    const settled = await releasesOf(till.token, shortId);
+    expect(settled.filter(r => r.txid === refusal.txid).map(r => r.slot)).toEqual([1]);
+    await hook('/test/cert-key', {off: true});
+    expect((await post(reportRoute, till.token, refusal)).status).toBe(409);
+    expect(await releasesOf(till.token, shortId)).toEqual(settled);
   });
 
   it('is in the backup', async () => {
@@ -808,6 +964,22 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
   };
   type Answer = {ok: boolean; held: number[]; released: number[]; spent: number[]; ignored: number[]};
   type Entry = {slot: number; kind: 'spent' | 'change'; txid: string; unspent?: unknown; spent?: unknown};
+
+  const federationSpent = new Set<string>();
+  beforeEach(() => {
+    federationSpent.clear();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url) !== 'https://guardian.test/') throw new Error('unexpected guardian');
+      const raw = JSON.parse(String(init?.body));
+      const reply = (rpc: {id: number; method: string; params: [{params: string}]}) => {
+        if (rpc.method === 'federation_id') return {jsonrpc:'2.0', id:rpc.id, result:FED};
+        expect(rpc.method).toBe('module_1_note_spent');
+        return {jsonrpc: '2.0', id: rpc.id, result: federationSpent.has(rpc.params[0].params)};
+      };
+      return Response.json(Array.isArray(raw) ? raw.map(reply) : reply(raw));
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
 
   /** The wiped phone's sale: it spent the notes of slots 2 and 3 and left its change opening in slot 5. */
   const T = txid(0xa1);
@@ -1034,22 +1206,27 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     });
   });
 
-  it('releases, after the grace and with no flag, a change slot whose transaction no slot signed (ENG-867 decision 4)', async () => {
+  it('keeps a change-only report held even after its grace', async () => {
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await strandedCard(token);
-    // A card pulled between SET_CHANGE and SIGN: a CHANGE slot, and no slot ever signed T.
-    expect(await reported(till.token, shortId, [changeSlot(6)])).toEqual({ok: true, held: [6], released: [], spent: [], ignored: []});
-    expect(await reported(till.token, shortId, [changeSlot(6)])).toEqual({ok: true, held: [6], released: [], spent: [], ignored: []});
+    await reported(till.token, shortId, [changeSlot(6)]);
     await age(shortId);
-    expect(await reported(till.token, shortId, [changeSlot(6)])).toEqual({ok: true, held: [], released: [6], spent: [], ignored: []});
-    const rels = await releasesOf(till.token, shortId);
-    expect(rels.map(r => [r.slot, r.txid])).toEqual([[6, T]]);
-    await expectSigned(shortId, rels);
-    // The gate then refuses a report of T like any released transaction.
-    const res = await post(`/cards/${shortId}/offline-charges`, till.token, charge({txid: T, inputs: [keyNonce(shortId, 2)], change: []}));
-    expect(res.status).toBe(409);
-    expect(((await res.json()) as {reason: string}).reason).toBe('double_spend');
+    expect(await reported(till.token, shortId, [changeSlot(6)])).toEqual({ok: true, held: [6], released: [], spent: [], ignored: []});
+    expect(await releasesOf(till.token, shortId)).toEqual([]);
+  });
+
+  it('keeps contradicted till reports held in both directions', async () => {
+    const token = await signIn();
+    const till = await newTill(token);
+    const shortId = await strandedCard(token);
+    federationSpent.add(keyNonce(shortId, 3));
+    await reported(till.token, shortId, [spentSlot(2), spentSlot(3), changeSlot(5)]);
+    await age(shortId);
+    const result = await reported(till.token, shortId, [spentSlot(2,T,{spent:true}), spentSlot(3,T,{unspent:true}), changeSlot(5)]);
+    expect(result).toEqual({ok:true, held:[2,3,5], released:[], spent:[], ignored:[]});
+    expect((await state(till.token,shortId)).notes.filter(n => n.slot === 2 || n.slot === 3).every(n => n.status === 'live')).toBe(true);
+    expect(await releasesOf(till.token, shortId)).toEqual([]);
   });
 
   it('releases the change slot of a transaction already released when its own grace ends', async () => {
@@ -1076,6 +1253,8 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await strandedCard(token);
+    federationSpent.add(keyNonce(shortId, 2));
+    federationSpent.add(keyNonce(shortId, 3));
     await reported(till.token, shortId, [spentSlot(2), changeSlot(5)]);
     await age(shortId);
     expect(await reported(till.token, shortId, [spentSlot(2, T, {spent: true}), changeSlot(5)])).toEqual({
@@ -1103,6 +1282,8 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await strandedCard(token);
+    federationSpent.add(keyNonce(shortId, 2));
+    federationSpent.add(keyNonce(shortId, 3));
     await reported(till.token, shortId, [spentSlot(2), spentSlot(3), changeSlot(5)]);
     await age(shortId);
     // The federation answered for slot 2 only (slot 3's check timed out): T landed.
@@ -1173,7 +1354,7 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     expect(reports[0]!.detail.conflicts).toEqual(refused.conflicts);
   });
 
-  it('refuses a released transaction on its release alone, as after a restore that lost the rows', async () => {
+  it('refuses a released transaction on its release alone, when historical hold rows are absent', async () => {
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await strandedCard(token);
@@ -1181,7 +1362,7 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     await age(shortId);
     await reported(till.token, shortId, [spentSlot(2, T, {unspent: true}), changeSlot(5)]);
     expect((await releasesOf(till.token, shortId)).map(r => r.slot)).toEqual([2, 5]);
-    // The backup leaves strandings out; releases are in it.
+    // A retained signed release is independently sufficient to identify this transaction.
     await runInDurableObject(stub(), (_instance, st) => {
       st.storage.sql.exec('DELETE FROM strandings');
     });
@@ -1238,9 +1419,10 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     });
     expect((await post(`/cards/${shortId}/load`, null, load(v, 5))).status).toBe(409);
     expect((await post(`/cards/${shortId}/load`, null, load(v, 4))).status).toBe(200);
-    // Released (no spent partner, after the grace): the slot is free again.
+    // An independently checked companion input can release the held change after grace.
+    await reported(till.token, shortId, [spentSlot(2)]);
     await age(shortId);
-    expect((await reported(till.token, shortId, [changeSlot(5)])).released).toEqual([5]);
+    expect((await reported(till.token, shortId, [spentSlot(2,T,{unspent:true}), changeSlot(5)])).released).toEqual([2,5]);
     expect(await free()).toEqual([0, 1, 5, 6, 7]);
     const now = (await state(till.token, shortId)).version;
     expect((await post(`/cards/${shortId}/intent`, till.token, intent(now, 5))).status).toBe(200);
@@ -1339,7 +1521,24 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     });
   });
 
-  it('is not in the backup', async () => {
+  it('binds release eligibility to every held slot on its transaction across normal partial scans', async () => {
+    const token = await signIn();
+    const till = await newTill(token);
+    const shortId = await strandedCard(token);
+    const evidence = () => runInDurableObject(stub(), (_, st) => strandingEvidence(st.storage.sql, shortId, T));
+    await reported(till.token, shortId, [changeSlot(5)]);
+    const partial = await evidence();
+    await reported(till.token, shortId, [changeSlot(5)]);
+    expect(await evidence()).toBe(partial);
+    await reported(till.token, shortId, [spentSlot(2)]);
+    const withCompanion = await evidence();
+    expect(withCompanion).not.toBe(partial);
+    await reported(till.token, shortId, [spentSlot(2), changeSlot(5)]);
+    expect(await evidence()).toBe(withCompanion);
+  });
+
+  it('restores the original spent and change holds with their release evidence and grace dates intact', async () => {
+    const {restoreSnapshot} = await import('../scripts/restore-snapshot');
     const token = await signIn();
     const till = await newTill(token);
     const shortId = await strandedCard(token);
@@ -1347,7 +1546,22 @@ describe('stranded notes (docs/OFFLINE-PROTOCOL.md § 7)', () => {
     const res = await stub().fetch('https://registry.internal/internal/backup', {method: 'POST'});
     const {key: objectKey} = (await res.json()) as {key: string};
     const snap = await decrypt(await (await env.BACKUPS!.get(objectKey))!.text(), BACKUP_IDENTITY);
-    expect(Object.keys(snap.tables)).not.toContain('strandings');
-    expect(Object.keys(snap.tables)).toContain('releases');
+    const observed = (sql: SqlStorage) => ({
+      rows: sql.exec('SELECT * FROM strandings ORDER BY slot').toArray(),
+      evidence: strandingEvidence(sql, shortId, T),
+      open: openStrandings(sql, shortId),
+    });
+    const original = await runInDurableObject(stub(), (_, st) => observed(st.storage.sql));
+    expect(original.rows).toHaveLength(2);
+    expect(original.open.map(s => s.slot)).toEqual([2, 5]);
+    expect(snap.tables.strandings).toEqual(original.rows);
+    const fresh = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+    await runInDurableObject(fresh, (_, st) => {
+      st.storage.sql.exec('DELETE FROM operators');
+      st.storage.sql.exec('DELETE FROM operator_setup_commands');
+      restoreSnapshot(st.storage, snap);
+      expect(observed(st.storage.sql)).toEqual(original);
+      expect(st.storage.sql.exec('SELECT * FROM restore_quarantine').toArray()).toEqual([]);
+    });
   });
 });

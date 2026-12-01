@@ -25,11 +25,8 @@ const mockRegistry = {
   retryPending: async () => [],
 } satisfies StoreApi;
 
-test('the first two cards receive the shared PIN, then closing clears it before a per-card batch', async () => {
-  const sharedPin = '5082';
-  const generatedPin = '9362';
-  const generate = jest.spyOn(pin, 'generatePin').mockReturnValue(generatedPin);
-  const holder = jest.spyOn(pin, 'useBatchPin');
+test('Setup issues both cards for holder activation without choosing or generating a PIN', async () => {
+  const generate = jest.spyOn(pin, 'generatePin');
   jest.spyOn(Date, 'now').mockReturnValue(NOW_MS);
   let cardNumber = 0;
   const install = jest
@@ -68,38 +65,16 @@ test('the first two cards receive the shared PIN, then closing clears it before 
     await enter('sign-in-password', 'test-password');
     await press('sign-in');
     await enter('batch-count', '2');
-    await enter('pin-batch-input', sharedPin);
+    expect(tree.root.findAllByProps({testID: 'pin-batch-input'})).toHaveLength(0);
     await press('review-batch');
     await press('start-batch');
-    expect(install.mock.calls.map(([, options]) => options.pin)).toEqual([
-      sharedPin,
-    ]);
     await press('install-card');
-    expect(install.mock.calls.map(([, options]) => options.pin)).toEqual([
-      sharedPin,
-      sharedPin,
-    ]);
+    expect(install.mock.calls.map(([, options]) => options.pin)).toEqual([null, null]);
     expect(generate).not.toHaveBeenCalled();
-    expect(mockRegistry.postBatch).toHaveBeenCalledTimes(1);
+    expect(mockRegistry.postBatch).toHaveBeenCalledWith(expect.objectContaining({pinPolicy: 'holder'}));
     expect(mockRegistry.postCard).toHaveBeenCalledTimes(2);
-    expect(
-      JSON.stringify([
-        mockRegistry.postBatch.mock.calls,
-        mockRegistry.postCard.mock.calls,
-      ]),
-    ).not.toContain(sharedPin);
-    const sharedHolder = holder.mock.results[0].value;
-    expect(sharedHolder.value).toBe(sharedPin);
-    await press('end-batch');
-    await press('close-batch');
-    expect(sharedHolder.value).toBeNull();
-
-    await press('pin-perCard');
-    await press('review-batch');
-    await press('start-batch');
-    expect(generate).toHaveBeenCalledTimes(1);
-    expect(install.mock.calls[2][1].pin).toBe(generatedPin);
-    expect(control('loop-pin-value').props.children).toBe(generatedPin);
+    expect(mockRegistry.postCard).toHaveBeenCalledWith(expect.objectContaining({pinPolicy: 'holder', pinState: 'awaitingHolder'}));
+    expect(tree.root.findAllByProps({testID: 'loop-pin-value'})).toHaveLength(0);
   } finally {
     await act(async () => {
       tree?.unmount();

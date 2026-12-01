@@ -252,6 +252,7 @@ if ! grep -aqF -- "$load_hash" "$bundle"; then
 	echo "main.jsbundle does not hold the load file hash $load_hash" >&2
 	exit 1
 fi
+python3 "$app/scripts/verify-packaged-issuers.py" "$bundle"
 # No LOCAL SESSION check: every bundle holds that label (SignInScreen imports it). The configuration
 # gate refuses LOCAL_SESSION_ENABLED = true, and App.tsx takes the session only under __DEV__.
 

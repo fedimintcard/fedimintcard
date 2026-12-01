@@ -319,6 +319,9 @@ impl KeySetupOutcome {
 /// observes which ones were absent first so the reply can say what changed. Never `--fresh`:
 /// re-keying destroys live notes, and a provisioner that did that would silently burn value.
 pub fn key_setup(cw: &mut CardWallet, pin: Option<&[u8]>) -> Result<KeySetupOutcome> {
+    if pin.is_some() && on_card(|| cw.card.applet_version())? == fedimint_card_host_card::AppletVersion::V4_1 {
+        anyhow::bail!("use holder PIN activation for this card");
+    }
     // Walk up to the card's last slot (`6B00`): a 2.0 card has 8, a 2.1 card 32. Reading past it
     // as "a key we did not produce" would refuse every 2.0 card.
     let before: Vec<Option<String>> = (0..SLOTS)

@@ -38,6 +38,7 @@ enum SetupPhase {
 
 struct Control {
     dir: PathBuf,
+    pairing_dir: PathBuf,
     registry: String,
     pos_url: Option<String>,
     live: RwLock<Weak<TillHandle>>,
@@ -46,6 +47,7 @@ struct Control {
     stop: watch::Sender<bool>,
     claim_lock: Mutex<()>,
     payout_lock: Mutex<()>,
+    portfolio: RwLock<Option<(Weak<crate::portfolio::Portfolio>, mpsc::Sender<crate::portfolio::OpenWallet>)>>,
 }
 
 #[derive(Clone)]
@@ -53,17 +55,49 @@ pub struct AdminState(Arc<Control>);
 
 impl AdminState {
     fn new(dir: PathBuf, registry: String, pos_url: Option<String>, joins: mpsc::Sender<JoinRequest>) -> Self {
+        Self::at(dir.clone(), dir, registry, pos_url, joins, watch::channel(false).0)
+    }
+
+    fn at(
+        dir: PathBuf,
+        pairing_dir: PathBuf,
+        registry: String,
+        pos_url: Option<String>,
+        joins: mpsc::Sender<JoinRequest>,
+        stop: watch::Sender<bool>,
+    ) -> Self {
         Self(Arc::new(Control {
             dir,
+            pairing_dir,
             registry,
             pos_url,
             live: RwLock::new(Weak::new()),
             joins,
             setup: watch::channel(SetupPhase::Opening).0,
-            stop: watch::channel(false).0,
+            stop,
             claim_lock: Mutex::new(()),
             payout_lock: Mutex::new(()),
+            portfolio: RwLock::new(None),
         }))
+    }
+
+    pub(crate) fn portfolio(&self, portfolio: &Arc<crate::portfolio::Portfolio>, joins: mpsc::Sender<crate::portfolio::OpenWallet>) {
+        *self.0.portfolio.write().unwrap() = Some((Arc::downgrade(portfolio), joins));
+    }
+
+    pub(crate) fn for_wallet(&self, dir: PathBuf) -> Self {
+        Self::at(
+            dir,
+            self.0.pairing_dir.clone(),
+            self.0.registry.clone(),
+            self.0.pos_url.clone(),
+            self.0.joins.clone(),
+            self.0.stop.clone(),
+        )
+    }
+
+    fn portfolio_now(&self) -> Option<Arc<crate::portfolio::Portfolio>> {
+        self.0.portfolio.read().unwrap().as_ref().and_then(|(p, _)| p.upgrade())
     }
 
     pub(crate) fn attach(&self, handle: &TillHandle) -> Arc<TillHandle> {
@@ -88,6 +122,10 @@ impl AdminState {
             .upgrade()
             .map(|h| (*h).clone())
             .ok_or_else(|| Reply::fail(503, "setup_required", "The till is not ready to take payments."))
+    }
+
+    pub(crate) fn pairing_dir(&self) -> &Path {
+        &self.0.pairing_dir
     }
 
     pub fn dir(&self) -> &Path {
@@ -152,18 +190,10 @@ async fn response_headers(req: Request, next: Next) -> Response {
 }
 
 fn router(state: AdminState, password: String) -> Router {
-    let controls = Router::new()
-        .route("/admin/status", get(status))
-        .route("/admin/sales", get(sales))
-        .route("/admin/join", post(join))
-        .route("/admin/claim", post(claim))
-        .route("/admin/pair", post(pair))
-        .merge(crate::payout::router())
-        .route_layer(middleware::from_fn_with_state(Arc::new(password), auth))
-        .layer(DefaultBodyLimit::max(32 * 1024))
-        .with_state(state);
+    let controls =
+        Router::new().fallback(scoped_controls).layer(middleware::from_fn_with_state(Arc::new(password), auth)).with_state(state);
     Router::new()
-        .merge(controls)
+        .fallback_service(controls)
         .route("/", get(|| async { Html(include_str!("admin.html")) }))
         .route(
             "/assets/figtree.ttf",
@@ -172,6 +202,86 @@ fn router(state: AdminState, password: String) -> Router {
         .route("/assets/Figtree-OFL.txt", get(|| async { include_str!("assets/Figtree-OFL.txt") }))
         .route("/healthz", get(|| async { Json(json!({"ok":true})) }))
         .layer(middleware::from_fn(response_headers))
+}
+
+async fn scoped_controls(State(root): State<AdminState>, req: Request) -> Response {
+    if req.uri().path().ends_with("/refund")
+        && let Some(portfolio) = root.portfolio_now()
+    {
+        match crate::portfolio::card_guard(&portfolio, &req) {
+            Err(reply) => return reply.into_response(),
+            Ok(Some(guard)) => {
+                return tokio::spawn(async move {
+                    let _guard = guard;
+                    wallet_controls(root, req).await
+                })
+                .await
+                .unwrap_or_else(|_| Reply::fail(503, "undecided", "Check the original refund before retrying.").into_response());
+            }
+            Ok(None) => {}
+        }
+    }
+    wallet_controls(root, req).await
+}
+
+async fn wallet_controls(root: AdminState, req: Request) -> Response {
+    use tower::ServiceExt as _;
+    let path = req.uri().path();
+    let global = matches!(path, "/admin/wallets" | "/admin/join" | "/admin/pair" | "/admin/claim");
+    let state = if global {
+        root.clone()
+    } else {
+        match crate::portfolio::hint(req.headers()) {
+            Err(r) => return r.into_response(),
+            Ok(selection) => match (root.portfolio_now(), selection) {
+                (Some(p), Some(id)) => match p.selected(id) {
+                    Ok(h) => match h.sweep_admin.clone() {
+                        Some(state) => state,
+                        None => return Reply::fail(503, "wallet_unavailable", "Wallet controls are starting.").into_response(),
+                    },
+                    Err(r) => return r.into_response(),
+                },
+                (Some(p), None) if p.multi() && path != "/admin/status" => return crate::portfolio::required().into_response(),
+                (_, Some(_)) => return Reply::fail(503, "setup_required", "Wallets are starting.").into_response(),
+                _ => root.clone(),
+            },
+        }
+    };
+    Router::new()
+        .route("/admin/status", get(status))
+        .route("/admin/sales", get(sales))
+        .route("/admin/pays/{pay_id}/refund", post(crate::pay::admin_refund))
+        .route("/admin/wallets", get(wallets).post(join_wallet))
+        .route("/admin/join", post(join))
+        .route("/admin/claim", post(claim))
+        .route("/admin/pair", post(pair))
+        .merge(crate::payout::router())
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .with_state(state)
+        .oneshot(req)
+        .await
+        .expect("infallible router")
+}
+
+async fn wallets(State(s): State<AdminState>) -> Reply {
+    match s.portfolio_now() {
+        Some(p) => Reply::ok(p.list()),
+        None => Reply::ok(json!({"wallets":[],"primary":null})),
+    }
+}
+
+async fn join_wallet(State(s): State<AdminState>, Json(req): Json<Invite>) -> Reply {
+    use fedimint_core::invite_code::InviteCode;
+    let invite = req.invite.trim();
+    let Ok(code) = invite.parse::<InviteCode>() else { return Reply::fail(400, "invalid_invite", "Enter a federation invite code.") };
+    let id = code.federation_id().to_string();
+    let sender = s.0.portfolio.read().unwrap().as_ref().map(|(_, send)| send.clone());
+    let Some(sender) = sender else { return Reply::fail(409, "setup_required", "Wait for the first wallet to open.") };
+    let (answer, reply) = oneshot::channel();
+    if sender.try_send(crate::portfolio::OpenWallet { id, invite: Some(invite.to_owned()), answer: Some(answer) }).is_err() {
+        return Reply::fail(503, "wallet_busy", "Another wallet is opening. Try again shortly.");
+    }
+    reply.await.unwrap_or_else(|_| Reply::fail(503, "wallet_unavailable", "Wallet setup stopped."))
 }
 
 async fn status(State(s): State<AdminState>) -> Reply {
@@ -365,6 +475,7 @@ pub async fn serve(
         let wallet = if Wallet::joined(&dir).await? {
             None
         } else {
+            ensure!(!dir.join(crate::portfolio::CATALOG).try_exists()?, "restore the original wallet from a complete till backup");
             loop {
                 state.0.setup.send_replace(SetupPhase::NeedsInvite);
                 let request = tokio::select! {
@@ -507,6 +618,8 @@ mod tests {
             ("POST", "/admin/join", Some("paired-pay-token"), StatusCode::UNAUTHORIZED),
             ("POST", "/admin/claim", None, StatusCode::UNAUTHORIZED),
             ("POST", "/admin/pair", None, StatusCode::UNAUTHORIZED),
+            ("POST", "/admin/pays/1/refund", Some("paired-pos-token"), StatusCode::UNAUTHORIZED),
+            ("POST", "/admin/pays/1/refund", Some(admin_password), StatusCode::SERVICE_UNAVAILABLE),
             ("GET", "/admin/sales", None, StatusCode::UNAUTHORIZED),
             ("GET", "/admin/payout", None, StatusCode::UNAUTHORIZED),
             ("GET", "/admin/status", Some(admin_password), StatusCode::OK),

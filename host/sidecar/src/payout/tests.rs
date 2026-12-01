@@ -241,7 +241,7 @@ impl Backend for Fake {
         Box::pin(async move { Ok(f) })
     }
 
-    fn export(&self, amount_msat: u64, tag: String) -> BoxFuture<'_, anyhow::Result<(String, u64)>> {
+    fn export(&self, amount_msat: u64, tag: String) -> BoxFuture<'_, anyhow::Result<super::backend::Export>> {
         Box::pin(async move {
             let mode = *self.export_mode.lock().unwrap();
             if mode == ExportMode::ErrBefore {
@@ -249,11 +249,11 @@ impl Backend for Fake {
             }
             *self.balance.lock().unwrap() -= amount_msat;
             let notes = format!("ecash-{tag}");
-            self.log.lock().unwrap().insert(tag, Tagged::Export { notes: notes.clone() });
+            self.log.lock().unwrap().insert(tag, Tagged::Export { notes: notes.clone(), operation_id: "dc".repeat(32) });
             if mode == ExportMode::ErrAfterSpend {
                 anyhow::bail!("the process stopped after the spend");
             }
-            Ok((notes, amount_msat))
+            Ok(super::backend::Export { notes, amount_msat, operation_id: "dc".repeat(32) })
         })
     }
 
@@ -836,7 +836,11 @@ async fn an_export_stopped_between_the_spend_and_the_save_is_found_by_its_tag() 
     assert_eq!(r.unwrap_err().body["payout"]["detail"], NOT_EXPORTED);
 
     let mut crashed = Record::new(Kind::Ecash, Origin::Manual, Some("c".into()), 7_000_000, 1);
-    fx.wallet.log.lock().unwrap().insert(crashed.export_tag(), Tagged::Export { notes: "ecash-crashed".into() });
+    fx.wallet
+        .log
+        .lock()
+        .unwrap()
+        .insert(crashed.export_tag(), Tagged::Export { notes: "ecash-crashed".into(), operation_id: "recovered-operation".into() });
     crashed.state = State::Exporting;
     fx.put(crashed.clone());
     fx.wallet.log_broken.store(true, Ordering::SeqCst);
@@ -853,7 +857,11 @@ async fn an_export_stopped_between_the_spend_and_the_save_is_found_by_its_tag() 
     late.state = State::Failed;
     late.detail = Some(NOT_EXPORTED.into());
     fx.put(late.clone());
-    fx.wallet.log.lock().unwrap().insert(late.export_tag(), Tagged::Export { notes: "ecash-late".into() });
+    fx.wallet
+        .log
+        .lock()
+        .unwrap()
+        .insert(late.export_tag(), Tagged::Export { notes: "ecash-late".into(), operation_id: "late-operation".into() });
     e.sweep(WAIT).await;
     assert_eq!(fx.get(&late.id).state, State::Exported);
 }
@@ -1126,4 +1134,125 @@ async fn migrated_flash_recipient_pins_the_credited_wallet_and_its_invoice_metad
             assert_eq!(fx.wallet.funded(), 1);
         }
     }
+}
+
+struct FediReceiver {
+    recipient: Mutex<super::fedi::Recipient>,
+    // Record the immutable request bytes without exposing them in assertion failures.
+    transfers: Mutex<Vec<(String, String, String)>>,
+    response: Mutex<Value>,
+}
+impl super::fedi::Delivery for FediReceiver {
+    fn recipient(&self) -> BoxFuture<'_, Result<super::fedi::Recipient, crate::till::Reply>> {
+        Box::pin(async { Ok(self.recipient.lock().unwrap().clone()) })
+    }
+    fn send<'a>(
+        &'a self,
+        id: &'a str,
+        _: &'a super::fedi::Transfer,
+        sender: &'a str,
+        notes: &'a str,
+    ) -> BoxFuture<'a, Result<Value, crate::till::Reply>> {
+        self.transfers.lock().unwrap().push((id.into(), sender.into(), notes.into()));
+        Box::pin(async { Ok(self.response.lock().unwrap().clone()) })
+    }
+}
+fn fedi_recipient() -> super::fedi::Recipient {
+    super::fedi::Recipient {
+        recipient_id: "@merchant:pilot.test".into(),
+        room_id: "!room:pilot.test".into(),
+        recipient_fingerprint: "ab".repeat(32),
+    }
+}
+
+#[tokio::test]
+async fn fedi_threshold_preserves_claims_and_reserve_and_resumes_the_same_export_until_received() {
+    use super::fedi::{self, Schedule, Trigger};
+    let fx = Fx::new(100);
+    fx.settings(|s| s.reserve_sat = 20);
+    *fx.wallet.obligations.lock().unwrap() = Ok(Obligations { pays_msat: 7000, topups_msat: 10000, fees_msat: 3000 });
+    let fed = "03".repeat(32);
+    let receiver = FediReceiver {
+        recipient: Mutex::new(fedi_recipient()),
+        transfers: Mutex::new(vec![]),
+        response: Mutex::new(json!({"state":"pending"})),
+    };
+    let mut schedule = Schedule {
+        recipient: fedi_recipient(),
+        federation_id: fed.clone(),
+        threshold_sat: 61,
+        interval_minutes: 15,
+        trigger: Trigger::Threshold,
+    };
+    let mut st = fx.store();
+    fedi::confirm(&mut st, &receiver, &fed, schedule.clone(), 0, 1).await.unwrap();
+    assert_eq!(st.file().version, 3);
+    fedi::tick(&fx.engine(), &fed, 1, &receiver).await.unwrap();
+    assert!(fx.store().file().records.is_empty());
+    schedule.threshold_sat = 60;
+    assert_eq!(fedi::confirm(&mut st, &receiver, &fed, schedule.clone(), 0, 2).await.unwrap_err().body["error"], "schedule_changed");
+    fedi::confirm(&mut st, &receiver, &fed, schedule, 1, 2).await.unwrap();
+    *fx.wallet.export_mode.lock().unwrap() = ExportMode::ErrAfterSpend;
+    fedi::tick(&fx.engine(), &fed, 2, &receiver).await.unwrap();
+    assert_eq!(*fx.wallet.balance.lock().unwrap(), 40_000);
+    let rec = fx.store().file().records[0].clone();
+    assert_eq!(rec.origin, Origin::Auto);
+    assert_eq!(rec.amount_msat, 60_000);
+    assert!(rec.to_json().get("notes").is_none());
+    assert_eq!(fx.engine().reclaim(&rec.id, WAIT).await.unwrap_err().status, 409);
+    assert_eq!(fx.engine().delivered(&rec.id).unwrap_err().status, 409);
+    assert!(fx.store().file().fedi.pending.is_some());
+    assert_eq!(fedi::tick(&fx.engine(), &"04".repeat(32), 3, &receiver).await.unwrap_err().status, 409);
+    receiver.recipient.lock().unwrap().recipient_fingerprint = "bc".repeat(32);
+    assert_eq!(fedi::tick(&fx.engine(), &fed, 4, &receiver).await.unwrap_err().status, 409);
+    *receiver.recipient.lock().unwrap() = fedi_recipient();
+    *receiver.response.lock().unwrap() = json!({"state":"delivered"});
+    fedi::tick(&fx.engine(), &fed, 5, &receiver).await.unwrap();
+    assert!(fx.store().file().fedi.pending.is_some());
+    *receiver.response.lock().unwrap() = json!({"state":"received"});
+    assert_eq!(fedi::tick(&fx.engine(), &fed, 6, &receiver).await.unwrap_err().status, 502);
+    assert!(fx.store().file().fedi.pending.is_some());
+    *receiver.response.lock().unwrap() = json!({"state":"received","receiver_operation_id":"ac".repeat(32)});
+    fedi::tick(&fx.engine(), &fed, 7, &receiver).await.unwrap();
+    fedi::tick(&fx.engine(), &fed, 8, &receiver).await.unwrap();
+    let st = fx.store();
+    assert!(st.file().fedi.pending.is_none());
+    assert_eq!(st.file().records.len(), 1);
+    assert_eq!(st.file().records[0].fedi_receipt.as_ref().unwrap().receiver_operation_id, "ac".repeat(32));
+    let tried = receiver.transfers.lock().unwrap();
+    assert_eq!(tried.len(), 4);
+    assert!(tried.iter().all(|r| r == &tried[0]));
+    assert_eq!(fx.wallet.log.lock().unwrap().len(), 1, "one wallet operation across interrupted responses");
+}
+
+#[tokio::test]
+async fn fedi_interval_waits_and_refuses_an_unconfirmed_recipient() {
+    use super::fedi::{self, Schedule, Trigger};
+    let fx = Fx::new(102);
+    fx.settings(|s| s.reserve_sat = 100);
+    *fx.wallet.export_quote.lock().unwrap() = Ok(1000);
+    let fed = "03".repeat(32);
+    let receiver = FediReceiver {
+        recipient: Mutex::new(fedi_recipient()),
+        transfers: Mutex::new(vec![]),
+        response: Mutex::new(json!({"state":"received","receiver_operation_id":"bc".repeat(32)})),
+    };
+    let mut schedule = Schedule {
+        recipient: fedi_recipient(),
+        federation_id: fed.clone(),
+        threshold_sat: 1000,
+        interval_minutes: 15,
+        trigger: Trigger::Interval,
+    };
+    schedule.recipient.recipient_fingerprint = "01".repeat(32);
+    assert_eq!(fedi::confirm(&mut fx.store(), &receiver, &fed, schedule.clone(), 0, 1000).await.unwrap_err().status, 409);
+    assert!(fx.store().file().fedi.schedule.is_none());
+    schedule.recipient = fedi_recipient();
+    fedi::confirm(&mut fx.store(), &receiver, &fed, schedule.clone(), 0, 1000).await.unwrap();
+    fedi::tick(&fx.engine(), &fed, 900999, &receiver).await.unwrap();
+    assert!(fx.store().file().records.is_empty());
+    fedi::tick(&fx.engine(), &fed, 901000, &receiver).await.unwrap();
+    assert_eq!(fx.store().file().records.len(), 1);
+    assert_eq!(fx.store().file().records[0].amount_msat, 1000);
+    assert_eq!(fx.store().file().fedi.next_at_ms, 1_801_000);
 }

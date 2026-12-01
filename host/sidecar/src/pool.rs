@@ -78,6 +78,9 @@ pub struct PoolFile {
     pub kits: Vec<KitRec>,
     #[serde(default)]
     pub entries: Vec<PoolRec>,
+    /// Original phone charge declarations for receipts whose queue entries have settled.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub receipts: HashMap<String, String>,
 }
 
 /// A kit issued to a phone. Kept after it is reclaimed (a tombstone).
@@ -180,15 +183,23 @@ pub fn reconcile(queue: &Queue, pool: &mut PoolLedger) -> Result<usize> {
         .iter()
         .filter(|e| matches!(e.state, EntryState::Issued { .. }) && owed.iter().any(|(b, _)| *b == e.blinded))
         .count();
-    if behind == 0 {
+    let missing: Vec<_> = queue
+        .file
+        .charges
+        .iter()
+        .filter(|c| !c.pool.is_empty() && !pool.file.receipts.contains_key(&c.txid))
+        .map(|c| (c.txid.clone(), receipt_digest(c)))
+        .collect();
+    if behind == 0 && missing.is_empty() {
         return Ok(0);
     }
     pool.commit(|f| {
-        for e in f.entries.iter_mut() {
+        for e in &mut f.entries {
             if let (EntryState::Issued { .. }, Some((_, txid))) = (&e.state, owed.iter().find(|(b, _)| *b == e.blinded)) {
                 e.state = EntryState::Used { txid: txid.clone() };
             }
         }
+        f.receipts.extend(missing);
     })?;
     tracing::warn!("offline pool: {behind} entr(ies) of queued phone charges were still issued; marked used");
     Ok(behind)
@@ -475,6 +486,7 @@ struct Checked {
     till_msat: u64,
     fees_msat: u64,
     fee_margin_msat: u64,
+    hold: Option<String>,
 }
 
 /// Take `charges` from phone `phone_id` into the till's queue (`POST /v1/offline/charges`).
@@ -533,6 +545,7 @@ pub fn ingest(
                     results.push(Ingested::ok(&entry.txid, "already"));
                     record.push((entry, this_request));
                 }
+                Decision::Settled(txid) => results.push(Ingested::ok(&txid, "already")),
                 Decision::Refused(r) => results.push(r),
                 Decision::Take(entry) => {
                     pending.push(results.len());
@@ -558,6 +571,7 @@ pub fn ingest(
                     let used: HashMap<&str, &str> =
                         taken.iter().flat_map(|e| e.pool.iter().map(|p| (p.blinded.as_str(), e.txid.as_str()))).collect();
                     let r = pl.commit(|f| {
+                        f.receipts.extend(taken.iter().map(|c| (c.txid.clone(), receipt_digest(c))));
                         for e in f.entries.iter_mut() {
                             if let Some(txid) = used.get(e.blinded.as_str()) {
                                 e.state = EntryState::Used { txid: (*txid).to_owned() };
@@ -592,34 +606,49 @@ pub fn ingest(
 /// takes before it.
 enum Decision {
     Already(OfflineCharge),
+    Settled(String),
     Refused(Ingested),
     Take(OfflineCharge),
 }
 
 fn decide(q: &Queue, pl: &PoolLedger, taken: &[OfflineCharge], phone_id: &str, c: OfflineCharge, checked: Checked, now: u64) -> Decision {
     let refused = |code, detail| Decision::Refused(Ingested::refused(&c.txid, code, detail, false));
-    if let Some(entry) = q.file.charges.iter().chain(taken).find(|x| x.txid == c.txid) {
-        return Decision::Already(entry.clone());
-    }
-    // Settled out of the queue since: the ledger has its pool entries used by it.
-    let mine = |state: &EntryState| matches!(state, EntryState::Used { txid } if *txid == c.txid);
-    if c.pool.iter().any(|p| pl.file.entries.iter().any(|e| e.blinded == p.blinded && mine(&e.state))) {
-        return Decision::Already(c);
-    }
-    let mut host = vec![];
+    // Verify every pool output belongs to this phone, including on replays.
+    let mut entries = Vec::with_capacity(c.pool.len());
     for p in &c.pool {
         let Some(e) = pl.file.entries.iter().find(|e| e.blinded == p.blinded) else {
-            return refused(
-                "pool_entry_unknown",
-                format!("pool entry {} is not one this till holds: never issued, or of a kit past its redeem window", p.blinded),
-            );
+            return refused("pool_entry_unknown", "A pool output was never issued here or has expired.".into());
         };
         let Some(kit) = pl.kit(&e.kit_id).filter(|k| k.phone_id == phone_id) else {
-            return refused("pool_entry_unknown", format!("pool entry {} was not issued to phone {phone_id}", p.blinded));
+            return refused("pool_entry_unknown", "A pool output was issued to another phone.".into());
         };
         if e.amount_msat != p.amount_msat {
-            return refused("bad_charge", format!("pool entry {} is {} msat, not {}", p.blinded, e.amount_msat, p.amount_msat));
+            return refused("bad_charge", "A pool output has a different denomination.".into());
         }
+        entries.push((p, e, kit));
+    }
+    let receipt = receipt_digest(&c);
+    if let Some(entry) = q.file.charges.iter().chain(taken).find(|x| x.txid == c.txid) {
+        return if receipt_digest(entry) == receipt {
+            Decision::Already(entry.clone())
+        } else {
+            refused("receipt_conflict", "The charge differs from the saved receipt.".into())
+        };
+    }
+    if entries.iter().all(|(_, e, _)| matches!(&e.state,EntryState::Used {txid} if txid == &c.txid)) {
+        return match pl.file.receipts.get(&c.txid) {
+            Some(saved) if *saved == receipt => Decision::Settled(c.txid.clone()),
+            Some(_) => refused("receipt_conflict", "The charge differs from the saved receipt.".into()),
+            None => Decision::Refused(Ingested::refused(
+                &c.txid,
+                "legacy_receipt",
+                "The older till kept no exact receipt. Keep this payment for reconciliation.".into(),
+                true,
+            )),
+        };
+    }
+    let mut host = vec![];
+    for (p, e, kit) in entries {
         let reused = q.file.charges.iter().chain(taken).any(|x| x.txid != c.txid && x.pool.iter().any(|y| y.blinded == p.blinded));
         match &e.state {
             EntryState::Used { .. } => return refused("pool_entry_reused", format!("pool entry {} paid another charge", p.blinded)),
@@ -648,16 +677,26 @@ fn decide(q: &Queue, pl: &PoolLedger, taken: &[OfflineCharge], phone_id: &str, c
     Decision::Take(OfflineCharge {
         state: ChargeState::Queued,
         unsigned_hex: checked.unsigned_hex,
-        signed_at: if c.signed_at > 0 { c.signed_at } else { now },
+        signed_at: signed_time(&c),
         host,
         till_msat: checked.till_msat,
         overpay_msat: checked.till_msat - c.price_msat,
         fees_msat: checked.fees_msat,
         fee_margin_msat: checked.fee_margin_msat,
-        detail: None,
+        detail: checked.hold,
         synced: false,
         ..c
     })
+}
+
+fn signed_time(c: &OfflineCharge) -> u64 {
+    if c.signed_at == 0 { c.ts_unix_ms } else { c.signed_at }
+}
+
+fn receipt_digest(c: &OfflineCharge) -> String {
+    use fedimint_core::bitcoin::hashes::sha256;
+    let claims = (&c.signed_hex, &c.short_id, &c.client_ref, &c.inputs, &c.change, &c.pool, c.price_msat, c.ts_unix_ms, signed_time(c));
+    sha256::Hash::hash(&serde_json::to_vec(&claims).expect("receipt consists of JSON values")).to_string()
 }
 
 /// The sale of a phone's charge, `offline` as the till's own; a `client_ref` the ledger has under
@@ -696,7 +735,7 @@ type Refusal = (&'static str, String);
 /// The charge as its signed bytes say, checked against everything it declares: the txid, its
 /// inputs (mint notes of this till's federation, each with its card's signature over the txid),
 /// and each output either declared change (`blind(nonce, blinding key)`) or a pool entry, at its
-/// index. A fee the inputs no longer cover is logged, not refused: the money is taken already.
+/// index. A valid signed charge whose fees have changed remains on hold until its signed budget is sufficient.
 fn check(c: &OfflineCharge, keys: &TillKeys, decoders: &ModuleDecoderRegistry) -> Result<Checked, Refusal> {
     let bad = |m: String| ("bad_charge", m);
     let signed = c.signed_hex.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| bad("no signed transaction".into()))?;
@@ -718,8 +757,9 @@ fn check(c: &OfflineCharge, keys: &TillKeys, decoders: &ModuleDecoderRegistry) -
     }
     let reg = ModuleRegistry::default();
     let msg = Message::from_digest(txid.to_byte_array());
-    let mut in_sum = 0u64;
-    let mut fees = 0u64;
+    let mut nonces = HashSet::new();
+    let mut slots = HashSet::new();
+    let mut output_nonces = HashSet::new();
     for ((input, sig), declared) in tx.inputs.iter().zip(sigs).zip(&c.inputs) {
         let (amount, nonce, signature) = keys
             .mint_version
@@ -729,6 +769,9 @@ fn check(c: &OfflineCharge, keys: &TillKeys, decoders: &ModuleDecoderRegistry) -
         if amount.msats != declared.amount_msat || nonce_hex != declared.nonce || signature.consensus_encode_to_hex() != declared.signature
         {
             return Err(bad(format!("input {nonce_hex} is not what the charge declares")));
+        }
+        if nonce_for(XOnlyPublicKey::from(nonce.0)) != nonce || !nonces.insert(nonce.0) || !slots.insert(declared.slot) {
+            return Err(bad("input nonces and card slots must be unique".into()));
         }
         let pk = keys
             .tbs_pks
@@ -741,13 +784,10 @@ fn check(c: &OfflineCharge, keys: &TillKeys, decoders: &ModuleDecoderRegistry) -
         if SECP256K1.verify_schnorr(sig, &msg, &key).is_err() {
             return Err(("bad_signature", format!("the card's signature for note {nonce_hex} does not verify")));
         }
-        in_sum += amount.msats;
-        fees += keys.fee_msat(amount.msats);
     }
     if c.pool.is_empty() || tx.outputs.len() != c.change.len() + c.pool.len() {
         return Err(bad(format!("{} outputs, {} change and {} pool declared", tx.outputs.len(), c.change.len(), c.pool.len())));
     }
-    let mut out_sum = 0u64;
     let mut till_msat = 0u64;
     for (i, output) in tx.outputs.iter().enumerate() {
         let (amount, blinded) = keys
@@ -756,15 +796,18 @@ fn check(c: &OfflineCharge, keys: &TillKeys, decoders: &ModuleDecoderRegistry) -
             .ok_or_else(|| bad(format!("output {i} is not a note of this till's mint")))?;
         let i = i as u64;
         let amount = amount.msats;
-        if amount < keys.fee.output_floors().minimum {
-            return Err(bad(format!("output {i} is too small for this mint to redeem")));
+        if !output_nonces.insert(blinded.consensus_encode_to_hex()) || keys.tbs_pks.tier(&Amount::from_msats(amount)).is_err() {
+            return Err(bad(format!("output {i} repeats a blinded nonce or uses an unknown denomination")));
         }
         let ok = if let Some(ch) = c.change.iter().find(|ch| ch.out_idx == i) {
             let nonce = PublicKey::from_str(&ch.nonce).map(Nonce).map_err(|_| bad(format!("change {i}'s nonce")))?;
             let bk = BlindingKey::consensus_decode_hex(&ch.blinding_key, &reg).map_err(|_| bad(format!("change {i}'s blinding key")))?;
+            if !nonces.insert(nonce.0) || !slots.insert(ch.slot) || ch.nonce != hex::encode(nonce.0.serialize()) {
+                return Err(bad("change nonces and card slots must be unique and canonical".into()));
+            }
             ch.amount_msat == amount && keys.mint_version.blind(nonce, bk) == blinded && nonce_for(XOnlyPublicKey::from(nonce.0)) == nonce
         } else if let Some(p) = c.pool.iter().find(|p| p.out_idx == i) {
-            till_msat += amount;
+            till_msat = till_msat.checked_add(amount).ok_or_else(|| bad("till output total exceeds the amount range".into()))?;
             p.amount_msat == amount && p.blinded == blinded.consensus_encode_to_hex()
         } else {
             false
@@ -772,24 +815,68 @@ fn check(c: &OfflineCharge, keys: &TillKeys, decoders: &ModuleDecoderRegistry) -
         if !ok {
             return Err(bad(format!("output {i} is neither the change nor the pool entry the charge declares")));
         }
-        out_sum += amount;
-        fees += keys.fee_msat(amount);
     }
     if c.price_msat == 0 || c.price_msat > till_msat {
         return Err(bad(format!("a price of {} msat for {till_msat} msat to the till", c.price_msat)));
     }
-    if in_sum < out_sum + fees {
-        tracing::warn!(
-            "phone charge {}: its inputs ({in_sum} msat) no longer cover its outputs and today's fees ({} msat); the federation refuses it unless they fall",
-            c.txid,
-            out_sum + fees
-        );
-    }
+    let funding = coverage(c, keys).map_err(bad)?;
     tx.signatures = TransactionSignature::NaiveMultisig(vec![]);
     Ok(Checked {
         unsigned_hex: tx.consensus_encode_to_hex(),
         till_msat,
-        fees_msat: fees,
-        fee_margin_msat: in_sum.saturating_sub(out_sum + fees),
+        fees_msat: funding.fees,
+        fee_margin_msat: funding.margin,
+        hold: funding.hold,
     })
+}
+
+/// Old queues may predate the full ingest checks. Recheck a phone's signed declarations before
+/// letting any reported transaction reach the registry; direct till charges use its local wallet outputs.
+pub(crate) fn report_coverage(c: &OfflineCharge, keys: &TillKeys) -> Result<Coverage, String> {
+    if !c.pool.is_empty() {
+        let checked = check(c, keys, &keys.mint_version.decoders(keys.mint_id)).map_err(|(_, detail)| detail)?;
+        if c.till_msat != checked.till_msat || c.unsigned_hex != checked.unsigned_hex {
+            return Err("saved charge disagrees with signed transaction".into());
+        }
+        return Ok(Coverage { fees: checked.fees_msat, margin: checked.fee_margin_msat, hold: checked.hold });
+    }
+    coverage(c, keys)
+}
+
+/// Compare signed face values with the wallet's current schedule. Insufficient fees, obsolete
+/// output floors and exact-balance policies can all change while the phone is disconnected.
+pub(crate) struct Coverage {
+    pub fees: u64,
+    pub margin: u64,
+    pub hold: Option<String>,
+}
+
+fn coverage(c: &OfflineCharge, keys: &TillKeys) -> Result<Coverage, String> {
+    let add = |total: u64, amount: u64| total.checked_add(amount).ok_or_else(|| "charge amount exceeds the supported range".to_owned());
+    let mut ins = 0u64;
+    let mut outs = 0u64;
+    let mut fees = 0u64;
+    for i in &c.inputs {
+        ins = add(ins, i.amount_msat)?;
+        fees = add(fees, keys.fee_msat(i.amount_msat))?;
+    }
+    let mut below_floor = false;
+    let floor = keys.fee.output_floors().minimum;
+    let outputs = c
+        .change
+        .iter()
+        .map(|ch| ch.amount_msat)
+        .chain(c.pool.iter().map(|p| p.amount_msat))
+        .chain(c.host.iter().filter(|_| c.pool.is_empty()).map(|h| h.amount_msat));
+    for amount in outputs {
+        outs = add(outs, amount)?;
+        fees = add(fees, keys.fee_msat(amount))?;
+        below_floor |= amount < floor;
+    }
+    let budget = ins.checked_sub(outs).ok_or_else(|| "outputs exceed signed inputs".to_owned())?;
+    let margin = budget.saturating_sub(fees);
+    let hold = (below_floor || budget < fees || (!keys.surplus_allowed && budget != fees)).then(|| {
+        "Awaiting a compatible federation fee schedule. The signed payment is retained and no merchant credit has been recorded.".to_owned()
+    });
+    Ok(Coverage { fees, margin, hold })
 }

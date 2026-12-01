@@ -174,7 +174,7 @@ export function holdsPlace(seen: SeenTap): boolean {
 
 export interface TapOptions {
   /** The PIN to set; passed to `finishCard` and nowhere else. */
-  readonly pin: string;
+  readonly pin: string | null;
   /** Ops' answer for the chip: the card's own key set. */
   readonly managerKeys: (chip: string) => Promise<ManagerKeysReply>;
   readonly random: Random;
@@ -408,6 +408,9 @@ async function resumeTap(
     };
   }
   const answered = check.short_id === oldId && check.chip === chip;
+  if (options.pin === null && check.known) {
+    return guard('This card has already been issued. Use its balance screen for holder setup.', chip);
+  }
   if (pinSet && (!answered || check.known)) {
     // A card ops knows (a finished one, most likely): never touched.
     return guard(KEYED, chip);
@@ -575,7 +578,10 @@ export async function installTap(
       resumable: true,
     };
   }
-  const before = await probeCard(tx);
+  const before = await probeCard(tx, options.pin === null ? 1 : 0);
+  if (before.kind === 'differentVersion') {
+    return {installed: {ok: false, kind: 'guarded', phase: 'probe', reason: 'This card already has a different applet version. Check its balance before considering a reset.'}, setup: null};
+  }
   if (before.kind === 'old') {
     // An applet before 4.0: never installed over, keyed or given a PIN here.
     // The stop's reason is the old-card message, which offers its reset.

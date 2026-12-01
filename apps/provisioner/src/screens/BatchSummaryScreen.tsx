@@ -52,16 +52,17 @@ export function BatchSummaryScreen({
   }
   const {summary, records, config, phase} = batch;
   const left = Math.max(0, config.count - records.length);
+  const programmed = records.filter(r => r.ok).length;
   const stopped = summary.failed + summary.unspendable;
   const closing = summary.pending > 0 && pendingConfirm;
   return (
     <Screen title={SUMMARY.title} onBack={phase !== 'ended' ? onBack : undefined}>
       <ScrollView contentContainerStyle={local.scroll} testID="summary-scroll">
         <Text style={[local.headline, {color: t.ink}]} accessibilityRole="header">
-          {SUMMARY.headline(summary.spendable, config.count)}
+          {SUMMARY.headline(programmed, config.count)}
         </Text>
         <View style={local.stats}>
-          <Stat value={summary.spendable} label={SUMMARY.programmed} tone="accent" />
+          <Stat value={programmed} label={SUMMARY.programmed} tone="accent" />
           <Stat value={stopped} label={SUMMARY.stopped} tone={stopped > 0 ? 'danger' : 'ink'} />
           <Stat value={summary.pending} label={SUMMARY.pending} tone="ink" />
         </View>

@@ -48,7 +48,7 @@ import {TextInput, type TextInputProps} from 'react-native';
 import {secureRandomUnit} from './secureRandom';
 
 /** Where the PIN enters: BatchSetup itself, or the loop's generated reveal. */
-export type PinPolicy = 'batch' | 'perCard';
+export type PinPolicy = 'batch' | 'perCard' | 'holder';
 
 /**
  * The applet's bounds, transcribed from `FedimintCardApplet.java`
@@ -71,6 +71,7 @@ export const PIN_TRIES = 3;
 export const GENERATED_PIN_LENGTH = 6;
 
 export const PIN_POLICY_LABEL: Record<PinPolicy, string> = {
+  holder: 'Chosen by the holder at first top-up',
   batch: 'One PIN for the batch',
   perCard: 'A PIN per card, generated',
 };

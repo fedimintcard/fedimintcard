@@ -748,13 +748,20 @@ impl Wallet {
 
     /// Reissue notes into the wallet. Notes that were already reissued count as done.
     pub async fn import_notes(&self, oob: OOBNotes) -> Result<Imported> {
+        use fedimint_core::bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
+        use fedimint_core::encoding::Encodable as _;
+
         let mint = self.mint()?;
         let face = oob.total_amount();
-        let op = match mint.reissue_external_notes(oob, ()).await {
-            Ok(op) => op,
-            Err(ReissueExternalNotesError::AlreadyReissued) => {
-                return Ok(Imported { face, fee_msat: 0, wallet_credit_msat: None, already: true });
-            }
+        // The pinned mint client identifies a reissue by SHA256("oob-reissue" || encoded notes).
+        // OperationAlreadyExists also covers a reissue whose outputs are still pending.
+        let mut engine = sha256::Hash::engine();
+        engine.input(b"oob-reissue");
+        oob.notes().consensus_encode(&mut engine)?;
+        let existing_op = OperationId(sha256::Hash::from_engine(engine).to_byte_array());
+        let (op, already) = match mint.reissue_external_notes(oob, ()).await {
+            Ok(op) => (op, false),
+            Err(ReissueExternalNotesError::AlreadyReissued) => (existing_op, true),
             Err(e) => return Err(e.into()),
         };
         let mut stream = mint.subscribe_reissue_external_notes(op).await?.into_stream();
@@ -771,11 +778,12 @@ impl Wallet {
         tokio::time::timeout(Duration::from_secs(120), wait).await.context("reissue timed out")??;
         let fees = self.final_reissue_fee_msat(op).await;
         let wallet_credit_msat = fees.and_then(|fee| face.msats.checked_sub(fee));
-        let fee_msat = match fees {
-            Some(fee) => fee,
-            None => self.client.get_operation_fees(op).await.ok().flatten().map(|a| a.get_bitcoin().msats).unwrap_or(0),
+        let fee_msat = match (already, fees) {
+            (true, _) => 0,
+            (false, Some(fee)) => fee,
+            (false, None) => self.client.get_operation_fees(op).await.ok().flatten().map(|a| a.get_bitcoin().msats).unwrap_or(0),
         };
-        Ok(Imported { face, fee_msat, wallet_credit_msat, already: false })
+        Ok(Imported { face, fee_msat, wallet_credit_msat, already })
     }
 
     /// `ecash export`: take notes worth exactly `amount_msat` out of the wallet with the stock

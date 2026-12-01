@@ -78,6 +78,24 @@ try {
     facts.push(`local session: ${localSession === 'true' ? 'enabled' : 'disabled'}`);
   }
 
+  if (production) {
+    const trust = require('../src/registryTrust.json');
+    const {ECDH} = require('node:crypto');
+    if (trust.defaultEndpoint !== 'production') problems.push('shipping default must be production');
+    for (const name of ['production', 'test']) {
+      const origin = origins[name];
+      const key = trust.issuers[origin];
+      try {
+        if (!origin || !/^04[0-9a-f]{128}$/.test(key) ||
+            ECDH.convertKey(key, 'prime256v1', 'hex', 'hex', 'uncompressed') !== key) throw new Error();
+      } catch {
+        problems.push('missing or invalid independently confirmed P-256 issuer pin for ' + name);
+      }
+    }
+    if (origins.test === origins.production || (trust.issuers[origins.test] && trust.issuers[origins.test] === trust.issuers[origins.production])) {
+      problems.push('test and production must use distinct registries and issuer keys');
+    }
+  }
   const keys = Object.keys(origins);
   if (keys.length === 0) {
     problems.push('REGISTRY_ORIGINS declares no endpoint');

@@ -268,18 +268,11 @@ export async function signIn(
 }
 
 /** The operator a live session token belongs to, or null. */
-export async function operatorFor(
-  storage: DurableObjectStorage,
-  token: string,
-  now: number,
-): Promise<number | null> {
-  if (!token.startsWith('op_')) {
-    return null;
-  }
+export function operatorForHash(storage: DurableObjectStorage, hash: string, now: number): number | null {
   const row = storage.sql
     .exec(
       'SELECT operator_id, expires_at, revoked_at FROM sessions WHERE token_hash = ?',
-      await sha256Hex(token),
+      hash,
     )
     .toArray()[0] as
     | {operator_id: number; expires_at: number; revoked_at: number | null}
@@ -343,20 +336,24 @@ export async function createTill(
   operatorId: number,
   name: string,
   now: number,
+  authorize: () => void,
 ): Promise<{till_id: number; name: string; token: string}> {
-  return insertTill(storage.sql, operatorId, name, await newTillToken(), now);
+  const minted = await newTillToken();
+  authorize();
+  return insertTill(storage.sql, operatorId, name, minted, now);
 }
 
 export function listTills(storage: DurableObjectStorage, operatorId: number) {
   return storage.sql
     .exec(
-      'SELECT till_id, name, created_at, revoked_at FROM tills WHERE operator_id = ? ORDER BY till_id',
+      'SELECT till_id, name, created_at, revoked_at, slot_key_writer FROM tills WHERE operator_id = ? ORDER BY till_id',
       operatorId,
     )
     .toArray()
     .map(r => ({
       till_id: Number(r.till_id),
       name: String(r.name),
+      slot_key_writer: Number(r.slot_key_writer) === 1,
       created_at: Number(r.created_at),
       revoked_at: r.revoked_at === null ? null : Number(r.revoked_at),
     }));
@@ -376,24 +373,20 @@ export function revokeTill(
     return false;
   }
   storage.sql.exec(
-    'UPDATE tills SET revoked_at = COALESCE(revoked_at, ?) WHERE till_id = ?',
+    `UPDATE tills SET revoked_at = COALESCE(revoked_at, ?), slot_key_writer = 0,
+      token_hash = CASE WHEN token_hash = 'disabled:restored:' || till_id THEN 'disabled:' || till_id ELSE token_hash END
+     WHERE till_id = ?`,
     now,
     tillId,
   );
   return true;
 }
 
-export async function tillFor(
-  storage: DurableObjectStorage,
-  token: string,
-): Promise<Till | null> {
-  if (!token.startsWith('till_')) {
-    return null;
-  }
+export function tillForHash(storage: DurableObjectStorage, hash: string): Till | null {
   const row = storage.sql
     .exec(
       'SELECT till_id, operator_id, revoked_at FROM tills WHERE token_hash = ?',
-      await sha256Hex(token),
+      hash,
     )
     .toArray()[0] as
     | {till_id: number; operator_id: number; revoked_at: number | null}

@@ -44,6 +44,7 @@ use tokio_tungstenite::tungstenite::Message;
 /// The holder load routes for one card, as in `topup.rs`: its free slots (the first `free` of
 /// slots 1 to 7 no load took), and every load and outcome it was sent.
 struct FakeRegistry {
+    identity: String,
     federation_id: String,
     keys: Vec<String>,
     free: AtomicUsize,
@@ -59,7 +60,7 @@ struct FakeRegistry {
     unkeyed: Mutex<Vec<u8>>,
 }
 
-async fn slots(State(r): State<Arc<FakeRegistry>>, Path(_id): Path<String>) -> Json<Value> {
+async fn slots(State(r): State<Arc<FakeRegistry>>, Path(_id): Path<String>, headers: axum::http::HeaderMap) -> Json<Value> {
     let n = r.free.load(Ordering::SeqCst);
     let used: Vec<u64> = r
         .loads
@@ -71,7 +72,9 @@ async fn slots(State(r): State<Arc<FakeRegistry>>, Path(_id): Path<String>) -> J
     let free: Vec<Value> =
         (1..r.keys.len() as u64).filter(|s| !used.contains(s)).take(n).map(|s| json!({"slot": s, "pubkey": r.keys[s as usize]})).collect();
     let unkeyed = r.unkeyed.lock().unwrap().clone();
-    Json(json!({"version": r.version.load(Ordering::SeqCst), "federation_id": r.federation_id, "free": free, "unkeyed_slots": unkeyed}))
+    Json(
+        json!({"version": r.version.load(Ordering::SeqCst), "identity_checked": headers.get("X-Card-Identity").and_then(|h| h.to_str().ok()) == Some(r.identity.as_str()), "federation_id": r.federation_id, "free": free, "unkeyed_slots": unkeyed}),
+    )
 }
 
 async fn load(
@@ -121,6 +124,7 @@ fn sign_loaded(loads: &[Value], body: &Value) -> Vec<Value> {
 
 async fn serve_registry(r: Arc<FakeRegistry>) -> String {
     let app = axum::Router::new()
+        .route("/registry/cert-key", get(|| async { Json(json!({"key": fedimint_card_host_card::softkit::test_cert_key_hex()})) }))
         .route("/cards/{id}/slots", get(slots))
         .route("/cards/{id}/load", post(load))
         .route("/cards/{id}/load/outcome", post(outcome))
@@ -194,6 +198,7 @@ async fn start(on_ops: bool) -> anyhow::Result<(Fx, impl std::future::Future<Out
     }
     let short_id = short_id_of(&keys[0]);
     let registry = Arc::new(FakeRegistry {
+        identity: fedimint_card_host_card::softkit::test_trust(&mut *card.lock().unwrap())?.identity(),
         federation_id: wallet.federation_id().to_string(),
         keys: keys.iter().map(|k| k.to_string()).collect(),
         free: AtomicUsize::new(7),
@@ -232,9 +237,15 @@ async fn start(on_ops: bool) -> anyhow::Result<(Fx, impl std::future::Future<Out
 }
 
 /// A pay of `price_msat` in `state`, charged to card `short_id`, put in the till's store.
-fn put_pay(pays: &Pays, client_ref: &str, state: PayState, price_msat: u64, short_id: Option<&str>) -> u64 {
+fn put_pay(f: &Fx, client_ref: &str, state: PayState, price_msat: u64, short_id: Option<&str>) -> u64 {
     let rec = PayRec {
         pay_id: 0,
+        origin_hash: Some({
+            use fedimint_core::bitcoin::hashes::{Hash as _, sha256};
+            sha256::Hash::hash(&[0x55; 32]).to_string()
+        }),
+        payer_key: short_id.map(|_| f.registry.keys[0].clone()),
+        payer_attestation: short_id.map(|_| f.registry.identity.split_once('/').unwrap().1.to_owned()),
         client_ref: client_ref.into(),
         bolt11: "lnbcrt1".into(),
         payment_hash: format!("{:064x}", rand::random::<u64>()),
@@ -257,7 +268,7 @@ fn put_pay(pays: &Pays, client_ref: &str, state: PayState, price_msat: u64, shor
         refund_txid: None,
         received_msat: None,
     };
-    pays.store.lock().unwrap().insert(rec).unwrap().pay_id
+    f.pays.store.lock().unwrap().insert(rec).unwrap().pay_id
 }
 
 /// Run `test` next to the actor (which is not `Send`) on this task.
@@ -280,6 +291,7 @@ async fn call(addr: SocketAddr, method: &str, path: &str, link: Option<&str>) ->
         _ => http.post(format!("http://{addr}{path}")).json(&json!({})),
     }
     .timeout(Duration::from_secs(120));
+    req = req.header("X-Payment-Key", "55".repeat(32));
     if let Some(l) = link {
         req = req.header("X-Card-Link", l);
     }
@@ -370,7 +382,7 @@ const PRICE: u64 = 11_150;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pay_failed_pay_goes_back_onto_its_card_once() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
-    let id = put_pay(&f.pays, "a", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "a", PayState::PayFailed, PRICE, Some(&f.short_id));
     let want = refund_for(&f.wallet, PRICE);
     // Never more than the till holds for the holder; what stays is less than the smallest note.
     let dust = PRICE - want;
@@ -416,7 +428,7 @@ async fn a_refund_gives_back_what_the_card_paid_overpay_included() -> anyhow::Re
     // The charge overpaid the till by the most a charge may (pos-core's MAX_TILL_OVERPAY): the
     // card paid the price and 2,048 msat more, all of it the holder's.
     let paid = PRICE + 2_048;
-    let id = put_pay(&f.pays, "over", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "over", PayState::PayFailed, PRICE, Some(&f.short_id));
     let mut rec = f.pays.get(id).unwrap();
     rec.received_msat = Some(paid);
     f.pays.store.lock().unwrap().put(&rec).unwrap();
@@ -445,10 +457,10 @@ async fn only_the_card_that_paid_and_only_a_pay_failed_pay_is_refunded() -> anyh
     let (f, actor) = start(true).await?;
     let other = short_id_of(&SoftCard::new().gen_key(0)?);
     assert_ne!(other, f.short_id);
-    let theirs = put_pay(&f.pays, "theirs", PayState::PayFailed, PRICE, Some(&other));
-    let paid = put_pay(&f.pays, "paid", PayState::Paid, PRICE, Some(&f.short_id));
-    let open = put_pay(&f.pays, "open", PayState::Paying, PRICE, Some(&f.short_id));
-    let unknown = put_pay(&f.pays, "unknown", PayState::PayFailed, PRICE, None);
+    let theirs = put_pay(&f, "theirs", PayState::PayFailed, PRICE, Some(&other));
+    let paid = put_pay(&f, "paid", PayState::Paid, PRICE, Some(&f.short_id));
+    let open = put_pay(&f, "open", PayState::Paying, PRICE, Some(&f.short_id));
+    let unknown = put_pay(&f, "unknown", PayState::PayFailed, PRICE, None);
     let (addr, pays, registry, card) = (f.addr, f.pays.clone(), f.registry.clone(), f.card.clone());
     with_actor(actor, async move {
         // Another card: refused before anything is loaded; the pay stays pay_failed.
@@ -478,7 +490,7 @@ async fn only_the_card_that_paid_and_only_a_pay_failed_pay_is_refunded() -> anyh
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refund_counts_no_slot_from_24_up_as_room() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
-    let id = put_pay(&f.pays, "full24", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "full24", PayState::PayFailed, PRICE, Some(&f.short_id));
     let (addr, pays, registry, card) = (f.addr, f.pays.clone(), f.registry.clone(), f.card.clone());
     with_actor(actor, async move {
         registry.free.store(0, Ordering::SeqCst);
@@ -495,7 +507,7 @@ async fn a_refund_counts_no_slot_from_24_up_as_room() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_card_or_a_till_off_ops_leaves_the_pay_owed() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
-    let id = put_pay(&f.pays, "full", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "full", PayState::PayFailed, PRICE, Some(&f.short_id));
     let (addr, pays, registry, card) = (f.addr, f.pays.clone(), f.registry.clone(), f.card.clone());
     with_actor(actor, async move {
         // No free slot: refused before anything is built; pay_failed, not refunding.
@@ -512,7 +524,7 @@ async fn a_full_card_or_a_till_off_ops_leaves_the_pay_owed() -> anyhow::Result<(
     .await;
 
     let (f, actor) = start(false).await?;
-    let id = put_pay(&f.pays, "local", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "local", PayState::PayFailed, PRICE, Some(&f.short_id));
     let (addr, pays, card) = (f.addr, f.pays.clone(), f.card.clone());
     with_actor(actor, async move {
         let (s, v) = refund(addr, id, Some(card)).await;
@@ -526,7 +538,7 @@ async fn a_full_card_or_a_till_off_ops_leaves_the_pay_owed() -> anyhow::Result<(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refund_cut_short_after_it_was_sent_is_finished_not_loaded_again() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
-    let id = put_pay(&f.pays, "cut", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "cut", PayState::PayFailed, PRICE, Some(&f.short_id));
     let (addr, pays, registry, card) = (f.addr, f.pays.clone(), f.registry.clone(), f.card.clone());
     with_actor(actor, async move {
         // The load reaches the federation, then the registry fails before it has the outcome:
@@ -553,7 +565,7 @@ async fn a_refund_cut_short_after_it_was_sent_is_finished_not_loaded_again() -> 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refund_whose_result_was_never_saved_is_not_loaded_again() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
-    let id = put_pay(&f.pays, "crash", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "crash", PayState::PayFailed, PRICE, Some(&f.short_id));
     let (addr, pays, registry, card, dir) = (f.addr, f.pays.clone(), f.registry.clone(), f.card.clone(), f.dir.path().to_owned());
     with_actor(actor, async move {
         let (s, v) = refund(addr, id, Some(card.clone())).await;
@@ -582,7 +594,7 @@ async fn a_refund_whose_result_was_never_saved_is_not_loaded_again() -> anyhow::
 async fn a_refund_cut_short_before_its_load_loads_once_on_the_next_call() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
     // A crash after `refunding` was saved and before the load was journalled: nothing moved.
-    let id = put_pay(&f.pays, "early", PayState::Refunding, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "early", PayState::Refunding, PRICE, Some(&f.short_id));
     let (addr, registry, card) = (f.addr, f.registry.clone(), f.card.clone());
     with_actor(actor, async move {
         let (s, v) = refund(addr, id, Some(card)).await;
@@ -598,7 +610,7 @@ async fn a_card_with_too_few_slots_takes_the_refund_over_several_taps_and_never_
     let (f, actor) = start(true).await?;
     // One free slot: a refund rounded up would load 2^21 for this price, twice what the till holds.
     let price = (1u64 << 20) + (1 << 10) + 1;
-    let id = put_pay(&f.pays, "slots", PayState::PayFailed, price, Some(&f.short_id));
+    let id = put_pay(&f, "slots", PayState::PayFailed, price, Some(&f.short_id));
     let min = f.wallet.min_denom();
     assert!(min <= 1 << 10, "the test federation's smallest note is {min}");
     let (addr, pays, registry, card, dir) = (f.addr, f.pays.clone(), f.registry.clone(), f.card.clone(), f.dir.path().to_owned());
@@ -649,7 +661,7 @@ async fn a_card_with_too_few_slots_takes_the_refund_over_several_taps_and_never_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refund_load_the_federation_never_took_is_kept_as_not_taken_and_loaded_once_again() -> anyhow::Result<()> {
     let (f, actor) = start(true).await?;
-    let id = put_pay(&f.pays, "never", PayState::PayFailed, PRICE, Some(&f.short_id));
+    let id = put_pay(&f, "never", PayState::PayFailed, PRICE, Some(&f.short_id));
     let want = refund_for(&f.wallet, PRICE);
     let before = f.wallet.balance_msat().await?;
     let (addr, pays, registry, card, dir, wallet) =

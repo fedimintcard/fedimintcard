@@ -98,6 +98,10 @@ impl SoftTransport {
 }
 
 impl Transport for SoftTransport {
+    fn trusted_slot_keys(&self) -> bool {
+        true
+    }
+
     fn transmit(&mut self, apdu: &[u8]) -> Result<Vec<u8>> {
         Ok(answer(&mut self.0.lock().unwrap(), apdu))
     }
@@ -128,6 +132,10 @@ impl<T: Transport> PullTransport<T> {
 }
 
 impl<T: Transport> Transport for PullTransport<T> {
+    fn trusted_slot_keys(&self) -> bool {
+        self.inner.trusted_slot_keys()
+    }
+
     fn transmit(&mut self, apdu: &[u8]) -> Result<Vec<u8>> {
         let n = self.sent;
         self.sent += 1;

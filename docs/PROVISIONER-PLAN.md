@@ -1,5 +1,7 @@
 # Plan: the fedimint-card provisioner, to store parity
 
+**4.1 amendment.** New batches use holder-chosen PINs. Setup installs, certifies and closes the empty card before handing it to its holder. The registry records the holder policy with an unset PIN. The operator never sees or chooses the holder's PIN. The batch and generated PIN choices below describe 4.0 issuance. [First top-up](TOPUP.md)
+
 Status: **build started** (2026-10-27). Re-verified against `main` @ `2c78c07` on
 2026-10-27. Build has started, with **P0, P1a, P1b and P1c as the parallel opening set**
 (§ 6). Rewritten after 66 commits landed on `main` (`2c78c07`): the spike is done on

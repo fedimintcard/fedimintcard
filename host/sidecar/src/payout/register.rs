@@ -39,7 +39,7 @@ pub struct Grant {
     pub confirmed_at_ms: u64,
     pub issued_at_ms: u64,
     // Only the hash reaches persistent storage.
-    token_hash: String,
+    pub(crate) token_hash: String,
 }
 
 /// Drop the grant. The automatic setting is left as it is: the grant never changed how a payout
@@ -86,7 +86,7 @@ pub async fn grant(State(admin): State<AdminState>, Json(req): Json<Enrollment>)
         .or(admin.pos_url())
         .and_then(|s| crate::pos::check_till_url(s).ok())
         .ok_or_else(|| Reply::fail(400, "bad_pos_url", "Supply the address the POS phone uses to reach this till."))?;
-    let token = crate::pos::read_token(admin.dir())
+    let token = crate::pos::read_token(admin.pairing_dir())
         .ok()
         .flatten()
         .ok_or_else(|| Reply::fail(503, "pos_unavailable", "The POS token is unavailable."))?;
@@ -206,13 +206,13 @@ pub async fn pos_control(State(h): State<TillHandle>, headers: HeaderMap, Json(r
     let admin =
         h.sweep_admin.as_ref().ok_or_else(|| Reply::fail(501, "sweeps_unavailable", "This service does not run automatic sweeps."))?;
     let _guard = admin.payout_lock().lock().await;
-    dispatch(admin.dir(), &headers, req)
+    dispatch(admin.dir(), admin.pairing_dir(), &headers, req)
 }
 
-pub(super) fn dispatch(dir: &std::path::Path, headers: &HeaderMap, req: Control) -> Result<Reply, Reply> {
+pub(super) fn dispatch(dir: &std::path::Path, pairing_dir: &std::path::Path, headers: &HeaderMap, req: Control) -> Result<Reply, Reply> {
     // The POS bearer, explicitly, even where loopback is exempt for sales. The pay token is not it.
     let pos = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|s| s.strip_prefix("Bearer ")).ok_or_else(failure)?;
-    if !crate::pos::read_token(dir).ok().flatten().is_some_and(|t| crate::pos::token_eq(t.as_bytes(), pos.trim().as_bytes())) {
+    if !crate::pos::read_token(pairing_dir).ok().flatten().is_some_and(|t| crate::pos::token_eq(t.as_bytes(), pos.trim().as_bytes())) {
         return Err(failure());
     }
     let secret = headers.get(SECRET_HEADER).and_then(|v| v.to_str().ok()).ok_or_else(failure)?;
@@ -410,11 +410,11 @@ pub(super) mod tests {
         let pay = crate::pos::ensure_pay_token(dir.path()).unwrap().0;
         let secret =
             secret_of(issue(dir.path(), "https://pos.example", &pos, enrollment(ADDRESS, 42)).unwrap().body["text"].as_str().unwrap());
-        assert!(dispatch(dir.path(), &HeaderMap::new(), read()).is_err());
-        assert!(dispatch(dir.path(), &headers(&pos, None), read()).is_err());
-        assert!(dispatch(dir.path(), &headers(&pay, Some(&secret)), read()).is_err(), "the pay scope never reaches sweeps");
-        assert!(dispatch(dir.path(), &headers(&secret, Some(&pos)), read()).is_err());
-        let ok = dispatch(dir.path(), &headers(&pos, Some(&secret)), read()).unwrap();
+        assert!(dispatch(dir.path(), dir.path(), &HeaderMap::new(), read()).is_err());
+        assert!(dispatch(dir.path(), dir.path(), &headers(&pos, None), read()).is_err());
+        assert!(dispatch(dir.path(), dir.path(), &headers(&pay, Some(&secret)), read()).is_err(), "the pay scope never reaches sweeps");
+        assert!(dispatch(dir.path(), dir.path(), &headers(&secret, Some(&pos)), read()).is_err());
+        let ok = dispatch(dir.path(), dir.path(), &headers(&pos, Some(&secret)), read()).unwrap();
         assert_eq!(ok.body["address"], ADDRESS);
         assert!(!crate::pos::pay_scope_allows("/v1/register-sweeps"));
     }

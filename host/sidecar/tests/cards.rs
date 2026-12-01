@@ -79,6 +79,9 @@ async fn fx_with(card: Box<dyn Card>, funds: Amount) -> anyhow::Result<Fx> {
 struct Shared(Rc<RefCell<SoftCard>>);
 
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<fedimint_core::secp256k1::XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(slot)
     }

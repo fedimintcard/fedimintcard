@@ -121,7 +121,7 @@ final class URLSessionLinkSocket: NSObject, LinkSocket {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 130
         cfg.waitsForConnectivity = false
-        session = URLSession(configuration: cfg)
+        session = URLSession(configuration: cfg, delegate: PairedTillSessionDelegate(), delegateQueue: nil)
         var req = URLRequest(url: url, timeoutInterval: 10)
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         task = session.webSocketTask(with: req)

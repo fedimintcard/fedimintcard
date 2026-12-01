@@ -67,12 +67,12 @@ import {
   createTill,
   hashPassword,
   listTills,
-  operatorFor,
+  operatorForHash,
   RateLimited,
   revokeTill,
   signIn,
   signOut,
-  tillFor,
+  tillForHash,
   type Till,
 } from './auth';
 import {
@@ -92,38 +92,45 @@ import {
   recordIntent,
   recordOutcome,
   recordSubmitted,
+  rejectionStatus,
   renewSlot,
 } from './cards';
 import {backupStatus, nextBackupAt, runBackup} from './backup';
 import {CHAIN_TIP_TTL_MS, chainTip, newTipCache, webFetch} from './chain';
 import {approveClaim, pollClaim, readClaim, startClaim} from './claims';
-import {migrate} from './db';
+import {migrate, restoreQuarantined} from './db';
 import {
   bearer,
+  Forbidden,
   fail,
   isPositiveInt,
+  isHex,
   isShortId,
   json,
   objectBody,
+  sha256Hex,
   ServiceUnavailable,
   Unprocessable,
 } from './http';
 import {changeSlotCheck, expireLoads, freeSlots, recordLoad, recordLoadOutcome, spendBudget} from './loads';
 import {
   certPublicKey,
-  chargeRejected,
   listOfflineReports,
   noteSigs,
   recordAttestation,
   recordOfflineCharge,
+  recordRejectedReleases,
   recordReleases,
   recordStranded,
-  reportRefused,
+  finishRefusedRelease,
+  approveReportRecovery,
   signNotes,
 } from './offline';
+import {putMintKeys} from './mint';
 import {isChip, issueManagerKeys} from './managerKeys';
 import {completeReset, resetCheck, resetOwner} from './reset';
 import {recovery} from './recovery';
+import {holderPin} from './holder-pin';
 import {closedReason, closeSuperseded, parseSupersedes, pinIsSet, resumeCheck} from './resume';
 
 export interface Env {
@@ -151,9 +158,10 @@ export interface Env {
    * `wrangler secret put CERT_SIGNING_KEY`. Without it the certificate routes answer 503.
    */
   readonly CERT_SIGNING_KEY?: string;
+  readonly SETTLEMENT_GUARDIANS?: string;
 }
 
-type Caller = {kind: 'operator'; operatorId: number} | {kind: 'till'; till: Till};
+type Caller = ({kind: 'operator'; operatorId: number} | {kind: 'till'; till: Till}) & {authorize: () => void};
 
 export class Registry {
   private readonly ctx: DurableObjectState;
@@ -174,6 +182,7 @@ export class Registry {
       if (currentAlarm === null || currentAlarm > nextSlot) {
         await ctx.storage.setAlarm(nextSlot);
       }
+      if (restoreQuarantined(ctx.storage.sql)) return;
       try {
         await applySetup(ctx.storage, env.OPERATOR_SETUP, Date.now());
       } catch (e) {
@@ -204,6 +213,10 @@ export class Registry {
       const done = await runBackup(this.ctx.storage, this.env.BACKUPS, this.env.BACKUP_RECIPIENT, Date.now());
       return json(200, {ok: true, ...done});
     }
+    if (restoreQuarantined(this.ctx.storage.sql)) {
+      return fail(503, 'Registry recovery is on hold. The restored backup omitted offline slot holds.');
+    }
+    if (url.pathname === '/health') return json(200, {ok: true});
     if (this.broken) {
       return fail(503, `the registry's operator setup was refused: ${this.broken}`);
     }
@@ -212,6 +225,7 @@ export class Registry {
     } catch (e) {
       if (e instanceof BadRequest) return fail(400, e.message);
       if (e instanceof NotFound) return fail(404, e.message);
+      if (e instanceof Forbidden) return fail(403, e.message);
       if (e instanceof Conflict) return fail(409, e.message);
       if (e instanceof Unprocessable) return fail(422, e.message);
       if (e instanceof RateLimited) return fail(429, e.message);
@@ -228,12 +242,20 @@ export class Registry {
   private async caller(request: Request): Promise<Caller | null> {
     const token = bearer(request);
     const storage = this.ctx.storage;
-    const operatorId = await operatorFor(storage, token, Date.now());
-    if (operatorId !== null) {
-      return {kind: 'operator', operatorId};
+    if (!token.startsWith('op_') && !token.startsWith('till_')) return null;
+    const hash = await sha256Hex(token);
+    if (token.startsWith('op_')) {
+      const current = () => operatorForHash(storage, hash, Date.now());
+      const operatorId = current();
+      return operatorId === null ? null : {kind: 'operator', operatorId, authorize: () => {
+        if (current() !== operatorId) throw new Forbidden('this operator session is no longer active');
+      }};
     }
-    const till = await tillFor(storage, token);
-    return till ? {kind: 'till', till} : null;
+    const till = tillForHash(storage, hash);
+    return till && {kind: 'till', till, authorize: () => {
+      const live = tillForHash(storage, hash);
+      if (live?.operator_id !== till.operator_id || live.till_id !== till.till_id) throw new Forbidden('this till is no longer active');
+    }};
   }
 
   private async route(request: Request, url: URL): Promise<Response> {
@@ -272,7 +294,7 @@ export class Registry {
     const poll = /^\/till-claims\/([^/]+)\/poll$/.exec(path);
     if (poll) {
       if (method !== 'POST') return fail(405, 'use POST');
-      return json(200, {ok: true, ...(await pollClaim(storage, poll[1]!, await objectBody(request), now))});
+      return json(200, {ok: true, ...(await pollClaim(storage, poll[1]!, await objectBody(request)))});
     }
 
     // A holder has the card and nothing else: these answer without a token.
@@ -283,7 +305,7 @@ export class Registry {
 
     if (path === '/registry/cert-key') {
       if (method !== 'GET') return fail(405, 'use GET');
-      return json(200, {ok: true, key: await certPublicKey(this.env.CERT_SIGNING_KEY)});
+      return json(200, {ok: true, card_identity_version: 1, key: await certPublicKey(this.env.CERT_SIGNING_KEY)});
     }
 
     const caller = await this.caller(request);
@@ -292,14 +314,15 @@ export class Registry {
       return fail(401, 'sign in first');
     }
 
+    const body = method === 'POST' || method === 'PUT' ? await objectBody(request) : null;
+    caller.authorize();
     const card = /^\/cards\/([^/]+)(\/.*)?$/.exec(path);
     if (card) {
-      return this.cardRoute(request, caller, card[1]!, card[2] ?? '', now);
+      return await this.cardRoute(request, caller, card[1]!, card[2] ?? '', now, body);
     }
 
     if ((path === '/federations' || path === '/federations/mintv2') && method === 'POST') {
       if (caller.kind !== 'till') return fail(403, 'only a till reports a federation name');
-      const body = await objectBody(request);
       if (!body) return fail(400, 'expected {federation_id, name}');
       const version = path === '/federations/mintv2' ? 'v2' : 'v1';
       if (body.mint_version !== undefined && body.mint_version !== version) return fail(400, 'wrong mint version for this endpoint');
@@ -313,6 +336,23 @@ export class Registry {
     }
     const op = caller.operatorId;
 
+    if (path === '/registry/federation-keys' && method === 'POST') {
+      if (!body || !isHex(body.federation_id, 32) || (body.mint_version !== 'v1' && body.mint_version !== 'v2')) {
+        return fail(400, 'expected federation_id, mint_version and independently verified tbs_pks');
+      }
+      const {federation_id, mint_version, tbs_pks} = body;
+      storage.transactionSync(() => putMintKeys(sql, op, federation_id, tbs_pks, now, mint_version, true));
+      return json(200, {ok: true});
+    }
+    const grant = /^\/tills\/(\d+)\/slot-key-access$/.exec(path);
+    if (grant && method === 'PUT') {
+      if (!body || typeof body.enabled !== 'boolean') return fail(400, 'expected enabled: true or false');
+      const updated = sql.exec(
+        'UPDATE tills SET slot_key_writer = ? WHERE operator_id = ? AND till_id = ? AND revoked_at IS NULL RETURNING till_id',
+        Number(body.enabled), op, Number(grant[1]),
+      ).toArray();
+      return updated.length ? json(200, {ok: true, enabled: body.enabled}) : fail(404, 'no active till for this operator');
+    }
     if (path === '/auth/operator/signout' && method === 'POST') {
       await signOut(storage, bearer(request), now);
       return json(200, {ok: true});
@@ -320,7 +360,6 @@ export class Registry {
     if (path === '/registry/batches') {
       if (method === 'GET') return json(200, {ok: true, batches: listBatches(sql, op)});
       if (method !== 'POST') return fail(405, 'use GET or POST');
-      const body = await objectBody(request);
       if (!body) return fail(400, 'the batch must be an object');
       return json(200, {ok: true, batch: createBatch(sql, op, body, now)});
     }
@@ -331,7 +370,6 @@ export class Registry {
         return json(200, {ok: true, cards: listCards(sql, op, batchId)});
       }
       if (method !== 'POST') return fail(405, 'use GET or POST');
-      const body = await objectBody(request);
       if (!body) return fail(400, 'the card row must be an object');
       // A resumed card names the short id it answered before; that row is
       // closed in the same transaction, or nothing is stored (resume.ts).
@@ -343,13 +381,11 @@ export class Registry {
     }
     if (path === '/registry/resume-check') {
       if (method !== 'POST') return fail(405, 'use POST');
-      const body = await objectBody(request);
       if (!body) return fail(400, 'expected {chip, short_id}');
       return json(200, {ok: true, ...resumeCheck(sql, op, body)});
     }
     if (path === '/registry/manager-keys') {
       if (method !== 'POST') return fail(405, 'use POST');
-      const body = await objectBody(request);
       if (!body) return fail(400, 'expected {chip}');
       // Read per request, so a secret set or removed applies at once.
       const keys = issueManagerKeys(storage, op, this.env.CARD_MANAGER_MASTER, body, now, id => cardOwner(sql, id));
@@ -362,7 +398,6 @@ export class Registry {
       const checking = reset[2] === 'reset-check';
       if (method !== (checking ? 'GET' : 'POST')) return fail(405, checking ? 'use GET' : 'use POST');
       // The chip the phone read: on the check as ?chip=, in the completion's body.
-      const body = checking ? null : await objectBody(request);
       if (!checking && !body) return fail(400, 'the completion must be an object');
       const chip = checking ? url.searchParams.get('chip') : body!.chip;
       if (checking && chip !== null && !isChip(chip)) {
@@ -380,9 +415,12 @@ export class Registry {
     if (attest) {
       if (method !== 'POST') return fail(405, 'use POST');
       if (!isShortId(attest[1])) return fail(400, 'short_id must be 8 lower-case hex characters');
-      const body = await objectBody(request);
       if (!body) return fail(400, 'expected {attest_pub}');
-      return json(200, {ok: true, ...(await recordAttestation(storage, this.env.CERT_SIGNING_KEY, op, attest[1], body))});
+      return json(200, {ok: true, ...(await recordAttestation(storage, this.env.CERT_SIGNING_KEY, op, attest[1], body, caller.authorize))});
+    }
+    if (path === '/registry/offline-reports/recover' && method === 'POST') {
+      approveReportRecovery(storage, op, body);
+      return json(200, {ok: true});
     }
     if (path === '/registry/offline-reports' && method === 'GET') {
       const id = url.searchParams.get('short_id');
@@ -403,19 +441,18 @@ export class Registry {
     if (path === '/tills') {
       if (method === 'GET') return json(200, {ok: true, tills: listTills(storage, op)});
       if (method !== 'POST') return fail(405, 'use GET or POST');
-      const body = await objectBody(request);
       const name = body?.name;
       if (typeof name !== 'string' || name.trim() === '' || name.length > 64) {
         return fail(400, 'a till needs a name of 1 to 64 characters');
       }
       // The token is shown once, here; only its hash is kept.
-      return json(200, {ok: true, ...(await createTill(storage, op, name.trim(), now))});
+      return json(200, {ok: true, ...(await createTill(storage, op, name.trim(), now, caller.authorize))});
     }
     const claim = /^\/till-claims\/([^/]+)(\/approve)?$/.exec(path);
     if (claim) {
       if (claim[2]) {
         if (method !== 'POST') return fail(405, 'use POST');
-        approveClaim(storage, op, claim[1]!, now);
+        approveClaim(storage, op, claim[1]!, Date.now());
         return json(200, {ok: true});
       }
       if (method !== 'GET') return fail(405, 'use GET');
@@ -436,6 +473,7 @@ export class Registry {
     shortId: string,
     rest: string,
     now: number,
+    body: Record<string, unknown> | null,
   ): Promise<Response> {
     const storage = this.ctx.storage;
     if (!isShortId(shortId)) {
@@ -448,6 +486,11 @@ export class Registry {
       return fail(404, `no card ${shortId}`);
     }
     const method = request.method;
+    if (rest === '/rejection-status') {
+      if (caller.kind !== 'till') return fail(403, 'only a till queries charge outcomes');
+      if (method !== 'POST') return fail(405, 'use POST');
+      return json(200, {ok: true, ...rejectionStatus(shortId, body?.txid)});
+    }
     expireLoads(storage, shortId, now);
     if (rest === '/state' && method === 'GET') {
       return json(200, {ok: true, ...cardState(storage.sql, shortId, now)});
@@ -466,15 +509,26 @@ export class Registry {
       // Its slot keys were replaced on the card when it was finished.
       return fail(410, `card ${shortId} was finished as ${closed.replacedBy}; it takes no more charges`);
     }
+    const claim = /^\/holder-pin\/(begin|reserve|finish)$/.exec(rest);
+    if (claim && method === 'POST' && caller.kind === 'till') {
+      if (!body) return fail(400, 'expected a JSON object');
+      const cert = await certPublicKey(this.certSecret());
+      caller.authorize();
+      if (cardOwner(storage.sql, shortId) !== mine || closedReason(storage.sql, shortId)) return fail(409, 'card ownership or lifecycle changed');
+      return json(200, {ok: true, ...holderPin(storage, shortId, cert, claim[1] as 'begin' | 'reserve' | 'finish', body)});
+    }
     if (!pinIsSet(storage.sql, shortId)) {
       // Nothing may be spent from it, so nothing may be put on it.
       return fail(409, `card ${shortId} has no PIN set; it takes no charges or loads`);
     }
-    const body = await objectBody(request);
     if (!body) return fail(400, 'expected a JSON object');
+    const mayWriteKeys = () => caller.kind === 'operator' || storage.sql.exec(
+      'SELECT 1 FROM tills WHERE operator_id = ? AND till_id = ? AND slot_key_writer = 1 AND revoked_at IS NULL',
+      caller.till.operator_id, caller.till.till_id,
+    ).toArray().length > 0;
     if (keying) {
       const keys = parseSlotKeys(body, firstKey ? Number(firstKey[1]) : undefined);
-      return json(200, {ok: true, ...addSlotKeys(storage, shortId, keys)});
+      return json(200, {ok: true, ...addSlotKeys(storage, shortId, keys, mayWriteKeys())});
     }
     // Refused above already; repeated so the type knows the caller is a till.
     if (caller.kind !== 'till') {
@@ -486,13 +540,18 @@ export class Registry {
     if (rest === '/submitted' && method === 'POST') {
       return json(200, {ok: true, ...recordSubmitted(storage, shortId, body)});
     }
-    if (rest === '/outcome' && method === 'POST') {
+    if ((rest === '/outcome' || rest === '/rejection') && method === 'POST') {
+      if (rest === '/rejection' && body.accepted !== false) {
+        return fail(400, 'the rejection route requires a rejected outcome');
+      }
       const {release, sign, ...done} = recordOutcome(storage, shortId, body, now);
       if (release) {
-        await recordReleases(storage, this.certSecret(), shortId, release.txid, release.slots, chargeRejected(release.txid), now);
+        await recordRejectedReleases(storage, this.certSecret(), shortId, release.txid, release.slots, now, caller.authorize);
+        caller.authorize();
       }
       if (body.accepted === true) {
-        await signNotes(storage, this.certSecret(), shortId, sign);
+        await signNotes(storage, this.certSecret(), shortId, sign, caller.authorize);
+        caller.authorize();
         return json(200, {ok: true, ...done, notes: noteSigs(storage.sql, shortId, String(body.txid))});
       }
       return json(200, {ok: true, ...done});
@@ -501,19 +560,20 @@ export class Registry {
       const done = recordOfflineCharge(storage, shortId, caller.till.till_id, body, now);
       if (!done.recorded) {
         if (done.release) {
-          const {txid, slots} = done.release;
-          await recordReleases(storage, this.certSecret(), shortId, txid, slots, reportRefused(txid, shortId), now);
+          await finishRefusedRelease(storage, this.certSecret(), shortId, caller.till.till_id, done.release, now, caller.authorize);
         }
         return json(409, {ok: false, reason: 'double_spend', conflicts: done.conflicts});
       }
       return json(200, {ok: true, version: done.version});
     }
     if (rest === '/stranded' && method === 'POST') {
-      return json(200, {ok: true, ...(await recordStranded(storage, this.certSecret(), shortId, caller.till.till_id, body, now))});
+      const result = await recordStranded(storage, this.certSecret(), shortId, caller.till.till_id, body, now, caller.authorize, this.env.SETTLEMENT_GUARDIANS);
+      caller.authorize();
+      return json(200, {ok: true, ...result});
     }
     const slot = /^\/slots\/(\d{1,2})$/.exec(rest);
     if (slot && method === 'PUT') {
-      return json(200, {ok: true, ...renewSlot(storage, shortId, Number(slot[1]), body)});
+      return json(200, {ok: true, ...renewSlot(storage, shortId, Number(slot[1]), body, mayWriteKeys())});
     }
     return fail(404, 'no such route');
   }
@@ -524,6 +584,8 @@ export class Registry {
     if (!isShortId(shortId)) {
       return fail(400, 'short_id must be 8 lower-case hex characters');
     }
+    const method = request.method;
+    const body = method === 'POST' && what !== 'slots' ? await objectBody(request) : null;
     if (cardOwner(storage.sql, shortId) === null) {
       return fail(404, `no card ${shortId}`);
     }
@@ -536,18 +598,23 @@ export class Registry {
       // The card was finished under new keys: these are gone from it.
       return fail(410, `card ${shortId} was finished as ${closed.replacedBy}; load that id`);
     }
-    if (!pinIsSet(storage.sql, shortId)) {
+    const unclaimed = !pinIsSet(storage.sql, shortId);
+    const holder = storage.sql.exec("SELECT 1 FROM cards WHERE short_id = ? AND pin_policy = 'holder'", shortId).toArray().length > 0;
+    if (unclaimed && !(what === 'slots' && holder)) {
       // A card with no PIN is one the provisioner did not finish: nothing may be loaded on it.
       return fail(409, `card ${shortId} has no PIN set; it takes no loads`);
     }
     expireLoads(storage, shortId, now);
-    const method = request.method;
     if (what === 'slots') {
       if (method !== 'GET') return fail(405, 'use GET');
-      return json(200, {ok: true, ...freeSlots(storage.sql, shortId)});
+      const topupId = request.headers.get('X-Topup-Id');
+      if (topupId !== null && !isHex(topupId, 8)) return fail(400, 'invalid top-up binding id');
+      const slots = freeSlots(storage.sql, shortId, request.headers.get('X-Card-Identity'), topupId);
+      if (slots.identity_checked === false) return fail(409, 'card identity does not match its registration');
+      return json(200, {ok: true, ...slots, ...(holder ? {holder_pin_required: unclaimed} : {}),
+        ...(unclaimed ? {free: [], unkeyed_slots: []} : {})});
     }
     if (method !== 'POST') return fail(405, 'use POST');
-    const body = await objectBody(request);
     if (!body) return fail(400, 'expected a JSON object');
     spendBudget(storage, shortId, now);
     if (what === 'load') {
@@ -632,9 +699,6 @@ const TIP_CACHE = newTipCache();
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/health') {
-      return json(200, {ok: true});
-    }
     if (url.pathname === '/v1/chain/tip') {
       // Answered by the Worker, not the object: it holds no state and must not queue behind writes.
       if (request.method !== 'GET') return fail(405, 'use GET');

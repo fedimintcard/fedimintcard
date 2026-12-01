@@ -171,7 +171,7 @@ test('batches and cards use §4 routes and the bearer token', async () => {
 });
 
 test('the card row never carries a PIN', async () => {
-  const {fetcher, bodies} = scriptedFetcher([() => ({status: 200, json: {}})]);
+  const {fetcher, bodies} = scriptedFetcher([() => ({status: 200, json: {stored: {...row({pin_set: true, pin_policy: 'perCard'}), received_at: 1}}})]);
   const client = new RegistryClient({baseUrl: 'https://registry.test', fetcher});
   await client.postCard('tok', row({pin_set: true, pin_policy: 'perCard'}));
   expect(Object.keys(bodies[0] as object).sort()).toEqual([
@@ -192,7 +192,7 @@ test('the card row never carries a PIN', async () => {
 test('the outbox freezes the row body at first write and re-posts it byte-identical', async () => {
   const {fetcher, bodies} = scriptedFetcher([
     () => ({status: 503, json: {reason: 'upstream-unavailable'}}),
-    () => ({status: 200, json: {stored: {}}}),
+    () => ({status: 200, json: {stored: {...row(), received_at: 1}}}),
   ]);
   const client = new RegistryClient({baseUrl: 'https://registry.test', fetcher});
   const outbox = new RegistryOutbox(client);
@@ -215,9 +215,9 @@ test('answered rows flip to false and are never re-posted', async () => {
   let calls = 0;
   const client = new RegistryClient({
     baseUrl: 'https://registry.test',
-    fetcher: async () => {
+    fetcher: async (_url, init) => {
       calls++;
-      return {ok: true, status: 200, json: async () => ({stored: {}})} as Response;
+      return {ok: true, status: 200, json: async () => ({stored: {...JSON.parse(String(init?.body)), received_at: 1}})} as Response;
     },
   });
   const outbox = new RegistryOutbox(client);

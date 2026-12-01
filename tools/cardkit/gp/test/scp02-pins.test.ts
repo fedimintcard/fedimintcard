@@ -133,6 +133,7 @@ const PINS = {
 describe('SCP02 on the wire: what a J3R180 receives, pinned at 4301b0a', () => {
   it('provision of a blank card offered its own set and the factory set', async () => {
     const card = new FakeCard();
+    card.appletMinor = 0; // The recorded wire transcript uses the 4.0 simulator.
     const r = await provision(card.transceive, PLAN, {
       ...fixed(),
       keys: [OWN, FACTORY_KEYS],
@@ -144,6 +145,7 @@ describe('SCP02 on the wire: what a J3R180 receives, pinned at 4301b0a', () => {
 
   it('rotateKeys from the factory set to the spike set, in place at version 01', async () => {
     const card = new FakeCard();
+    card.appletMinor = 0; // The recorded wire transcript uses the 4.0 simulator.
     const r = await rotateKeys(
       card.transceive,
       FACTORY_KEYS,
@@ -157,6 +159,7 @@ describe('SCP02 on the wire: what a J3R180 receives, pinned at 4301b0a', () => {
 
   it('factoryReset of a card installed and rotated to its own set', async () => {
     const card = new FakeCard();
+    card.appletMinor = 0; // The recorded wire transcript uses the 4.0 simulator.
     const installed = await provision(card.transceive, PLAN, {
       ...fixed(),
       keys: [OWN, FACTORY_KEYS],

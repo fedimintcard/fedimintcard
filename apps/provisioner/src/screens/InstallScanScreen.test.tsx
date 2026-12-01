@@ -72,6 +72,7 @@ test('closing the native scanner before a tap restores the same batch ready to r
   );
   const api = {
     ...localStoreApi(),
+    postBatch: async () => {},
     registryCertKey: async () => '02'.padEnd(66, '0'),
     chainTip: async () => H900000_HEX,
   };

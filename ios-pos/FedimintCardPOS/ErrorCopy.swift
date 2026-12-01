@@ -68,6 +68,7 @@ func errorCopy(_ kind: ErrorKind, _ detail: String, suggestedMsat: Int64? = nil,
     case .pinWait: return (holdCardCopy(waitS), "Tap again to finish the wait")
     case .signCheckFailed: return ("Nothing was spent", "The card did not sign. Tap again.")
     case .oldCard: return ("Old card", "This card needs a reset and a new set-up.")
+    case .holderPINRequired: return ("Choose a card PIN first", "Check the balance, then tap Choose card PIN.")
     case .pinRequired: return ("Something went wrong", "The app sent the charge without the holder's PIN. This is an app bug; the card was not touched.")
     case .conflict: return ("Something went wrong", detail)
     case .cardChanged: return ("Card changed", "The card was used elsewhere. Hold it to the phone and try again.")

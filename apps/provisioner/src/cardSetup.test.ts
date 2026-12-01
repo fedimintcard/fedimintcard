@@ -358,7 +358,7 @@ describe('applet 4.0 set-up: the anchor before SET_PIN, in one selection', () =>
     expect(r.ok).toBe(true);
     const after = ins(card.log).slice(1 + 1 + 16);
     // ... then the checks before the seal (GET_PUB 0, GET_CERT, GET_NONCE) and the sealed SET_PIN.
-    expect(after).toEqual([0x18, 0x16, 0x30, 0x31, 0x34, 0x19, 0x16, 0x11, 0x32, 0x44, 0x41]);
+    expect(after).toEqual([0x16, 0x18, 0x30, 0x31, 0x34, 0x19, 0x16, 0x11, 0x32, 0x44, 0x41]);
     // One selection: the only SELECT is the first APDU.
     expect(ins(card.log).filter(i => i === 'SELECT')).toHaveLength(1);
     const header = card.log.find(a => a[1] === 0x19)!;

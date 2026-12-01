@@ -1,15 +1,12 @@
 /**
  * S2. Batch setup, in two presses as the Cashu provisioner does it: the form
- * (federation, cards, PIN), then a review page whose one button
+ * (federation, count, daily limit), then a review page whose one button
  * starts the batch. Nothing reaches a card or the registry before that press.
  *
  * The federation is shown by its short id, decoded from the invite on the
  * phone, never as the raw invite. The reasons behind each
  * field live in (i) panels on the section headers, not under the fields.
  *
- * The screen holds no card state. The PIN is a `PinDraft` from `pin.ts`, which
- * lives in this component's state and in nothing else; the store receives the
- * *policy*, never the value.
  */
 import React, {useRef, useState} from 'react';
 import {
@@ -22,14 +19,7 @@ import {
   View,
 } from 'react-native';
 
-import {
-  digitsOnly,
-  PIN_MAX,
-  PIN_POLICY_LABEL,
-  type PinPolicy,
-  useBatchPin,
-  usePinDraft,
-} from '../pin';
+import {digitsOnly, PIN_POLICY_LABEL} from '../pin';
 import {FederationPicker} from '../FederationPicker';
 import {
   DEFAULT_FEDERATION,
@@ -77,14 +67,10 @@ export function BatchSetupScreen({
     settings.federation || DEFAULT_FEDERATION,
   );
   const [count, setCount] = useState('1');
-  const [policy, setPolicy] = useState<PinPolicy>('batch');
   const [limit, setLimit] = useState(String(DEFAULT_DAILY_LIMIT_SAT));
   const scroll = useRef<ScrollView>(null);
+  const opening = useRef(false);
   const [reviewing, setReviewing] = useState(false);
-  const draft = usePinDraft();
-  // The batch PIN crosses to the loop through `pin.ts`'s provider slot, never
-  // through the store: `BatchConfig` has no field for a value (§ 5).
-  const batchPin = useBatchPin();
   const [startFailed, setStartFailed] = useState<string | null>(null);
   const fed = useFederation(federation);
 
@@ -98,12 +84,10 @@ export function BatchSetupScreen({
   const limitNumber = Number(limit);
   const validLimit = /^\d{1,9}$/.test(limit);
 
-  const pinReady = policy === 'perCard' || draft.valid;
   const inviteReady = isInviteCode(federation);
   const ready =
     validCount &&
     validLimit &&
-    pinReady &&
     settingsAreReady({...settings, federation: federation.trim()});
 
   // What the operator still has to do, one line, in screen order.
@@ -111,9 +95,7 @@ export function BatchSetupScreen({
     ? SETUP.needFederation
     : !validCount
       ? SETUP.needCount(MAX_COUNT)
-      : !pinReady
-        ? SETUP.needPin
-        : !validLimit
+      : !validLimit
           ? SETUP.needLimit
           : null;
 
@@ -124,26 +106,21 @@ export function BatchSetupScreen({
     settings.setFederation(invite);
   };
 
-  const start = () => {
-    if (!ready) {
-      return;
-    }
+  const start = async () => {
+    if (!ready || opening.current) return;
+    opening.current = true;
     try {
-      app.startBatch({
+      await app.startBatch({
         federation: federation.trim(),
         count: countNumber,
-        pinPolicy: policy,
+        pinPolicy: 'holder',
         dailyLimitSat: limitNumber,
       });
-      // startBatch clears the previous batch's PIN. Set this one before
-      // onStart arms the first scan, keeping the PIN out of the batch config.
-      if (policy === 'batch' && draft.value !== null) {
-        batchPin.set(draft.value);
-      }
-      draft.clear();
       onStart();
     } catch (e) {
       setStartFailed(e instanceof Error ? e.message : SETUP.startFailed);
+    } finally {
+      opening.current = false;
     }
   };
 
@@ -167,7 +144,7 @@ export function BatchSetupScreen({
               <Divider />
               <ValueRow
                 label={SETUP.pin}
-                value={policy === 'batch' ? SETUP.pinBatchShort : SETUP.pinPerCardShort}
+                value={PIN_POLICY_LABEL.holder}
                 valueTone="ink"
               />
               <Divider />
@@ -253,50 +230,6 @@ export function BatchSetupScreen({
           </View>
 
           <View style={local.section}>
-            <SectionHeader help={SETUP.pinHelp} testID="pin-help">
-              {SETUP.pin}
-            </SectionHeader>
-            <Card>
-              <PolicyRow
-                label={PIN_POLICY_LABEL.batch}
-                on={policy === 'batch'}
-                onPress={() => setPolicy('batch')}
-                testID="pin-batch"
-              />
-              {policy === 'batch' ? (
-                <View style={local.pinBox}>
-                  <TextInput
-                    value={draft.value ?? ''}
-                    onChangeText={v => draft.set(v)}
-                    placeholder={SETUP.pinPlaceholder(PIN_MAX)}
-                    placeholderTextColor={t.dim}
-                    keyboardType="number-pad"
-                    secureTextEntry
-                    textContentType="none"
-                    autoComplete="off"
-                    maxLength={PIN_MAX}
-                    style={[s.input, local.pinInput, draft.value ? local.pinSpaced : null]}
-                    testID="pin-batch-input"
-                  />
-                  {draft.value && draft.problem ? (
-                    <Text style={[local.small, {color: t.danger}]} testID="pin-batch-problem">
-                      {draft.problem}
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-              <Divider />
-              <PolicyRow
-                label={PIN_POLICY_LABEL.perCard}
-                sub={policy === 'perCard' ? SETUP.perCardSub : undefined}
-                on={policy === 'perCard'}
-                onPress={() => setPolicy('perCard')}
-                testID="pin-perCard"
-              />
-            </Card>
-          </View>
-
-          <View style={local.section}>
             <SectionHeader help={SETUP.limitHelp} testID="limit-help">
               {SETUP.limit}
             </SectionHeader>
@@ -311,7 +244,7 @@ export function BatchSetupScreen({
                   maxLength={9}
                   // the last field: once the keyboard is up, show it above it
                   onFocus={() => setTimeout(() => scroll.current?.scrollToEnd({animated: true}), 250)}
-                  style={[s.input, local.pinInput]}
+                  style={[s.input, local.limitInput]}
                   testID="limit-input"
                 />
               </View>
@@ -385,38 +318,6 @@ function Stepper({
   );
 }
 
-function PolicyRow({
-  label,
-  sub,
-  on,
-  onPress,
-  testID,
-}: {
-  label: string;
-  sub?: string;
-  on: boolean;
-  onPress: () => void;
-  testID: string;
-}) {
-  const t = useTheme();
-  return (
-    <Pressable
-      style={local.policyRow}
-      onPress={onPress}
-      testID={testID}
-      accessibilityRole="radio"
-      accessibilityState={{selected: on}}>
-      <View style={[local.radio, {borderColor: on ? t.accent : t.dim}]}>
-        {on ? <View style={[local.radioDot, {backgroundColor: t.accent}]} /> : null}
-      </View>
-      <View style={local.grow}>
-        <Text style={[local.fieldLabel, {color: t.ink}]}>{label}</Text>
-        {sub ? <Text style={[local.small, {color: t.dim}]}>{sub}</Text> : null}
-      </View>
-    </Pressable>
-  );
-}
-
 const local = StyleSheet.create({
   grow: {flex: 1},
   scroll: {gap: 16, paddingTop: 2, paddingBottom: 8},
@@ -453,25 +354,7 @@ const local = StyleSheet.create({
     fontVariant: ['tabular-nums'],
     paddingVertical: 4,
   },
-  policyRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-    paddingHorizontal: 18,
-    paddingVertical: 12,
-  },
-  radio: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  radioDot: {width: 10, height: 10, borderRadius: 5},
-  pinBox: {paddingHorizontal: 18, paddingBottom: 12, gap: 6},
-  pinInput: {fontSize: 16, minHeight: 46},
-  pinSpaced: {fontSize: 20, letterSpacing: 6},
+  limitInput: {fontSize: 16, minHeight: 46},
   notes: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, padding: 14},
   noteChip: {
     fontFamily: FONT.medium,

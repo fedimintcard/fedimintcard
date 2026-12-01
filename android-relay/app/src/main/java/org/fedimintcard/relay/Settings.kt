@@ -51,12 +51,12 @@ fun parsePairing(input: String): Pairing? {
 class Settings(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("pos", Context.MODE_PRIVATE)
     var baseUrl: String
-        get() = prefs.getString("till_url", null)?.let { normalizeBaseUrl(it) } ?: DEFAULT_TILL_URL
+        get() = pairing?.url ?: prefs.getString("till_url", null)?.let { normalizeBaseUrl(it) } ?: DEFAULT_TILL_URL
         set(v) { prefs.edit().putString("till_url", v).apply() }
 
     /**
      * The paired till, kept encrypted under a Keystore key that never leaves the phone. Null when
-     * unpaired: then charges use the USB relay path (no token, no link).
+     * unpaired. A paired phone uses the address stored with its token.
      */
     var pairing: Pairing?
         get() {

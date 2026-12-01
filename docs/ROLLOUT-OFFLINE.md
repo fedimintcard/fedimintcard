@@ -146,8 +146,9 @@ registry's 404 by holding the slots, with nothing released until this step.
 - [ ] Migration v13 runs on the first request; it only adds the `strandings` table, which the
       backup leaves out.
 - [ ] Check: a balance tap and a charge through zion work as before (zion's till reports nothing
-      until a package with the till's half is on it, step 4's recipe, after this step). The next
-      backup decrypts (step 2) with schema v13 and no `strandings` table.
+      until a package with the till's half is on it, step 4's recipe, after this step). This historical
+      schema v13 rollout used backups without hold evidence. Current releases export format 4 and require at least format 3
+      for service recovery (see [registry restore requirements](../registry/OPERATOR-TRUST.md)).
 - Rollback: `npx wrangler rollback <previous version id>`. v12 code never reads `strandings`, but
   it has no gate on a late report of a released transaction. A release comes at least 37 days
   after a slot was first reported, so a rollback within 37 days of this deploy leaves nothing

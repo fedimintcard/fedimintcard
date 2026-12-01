@@ -1,0 +1,7 @@
+{
+  "defaultEndpoint": "production",
+  "issuers": {
+    "https://registry.fedimintcard.org": "0499dd2ef48c92688d9e68bb059ff7e54a80c35cdc6188b22aaa1a95f14d44a27b541c3965b516cda71f871550f49c21a9fa5b602f61ccebe9cf70fc6363fb9958",
+    "https://fedimintcard-registry-staging.old-cell-30e7.workers.dev": "04c76fa2e439b3f81a0dd93d5b1e503f29c8b02f2764233a685b58824fddbaaf97851dba364c01a8e25ebbaeeb6d660bb3d069e81d101a496512b42a666f7f8b15"
+  }
+}

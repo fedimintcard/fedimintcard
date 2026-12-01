@@ -84,6 +84,7 @@ pub fn class_of(cause: &(dyn std::error::Error + 'static)) -> Option<(u16, &'sta
     if let Some(StatusWord(sw)) = cause.downcast_ref::<StatusWord>() {
         return Some(match *sw {
             0x63C0..=0x63CF => (403, "wrong_pin"),
+            fedimint_card_host_card::SW_NO_PIN_SET => (409, "holder_pin_required"),
             SW_KEEP_HOLDING => (423, "pin_wait"),
             SW_OVER_LIMIT => (402, "card_limit"),
             _ => (502, "card_error"),
@@ -140,6 +141,7 @@ pub fn refusal(err: &anyhow::Error) -> Refusal {
             Some(a) => PinWait { askings: a }.to_string(),
             None => "hold the card: it owes a wait before it takes the PIN; tap again and hold it until it answers".into(),
         },
+        "holder_pin_required" => "choose a PIN at the first top-up before using this card".into(),
         "old_card" => OLD_CARD_MESSAGE.into(),
         "sign_check_failed" => "the card's signature failed its own check; nothing was spent, tap again".into(),
         _ => format!("{err:#}"),

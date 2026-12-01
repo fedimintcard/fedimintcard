@@ -42,10 +42,10 @@ class StrangerChangeRefusedTest {
     }
 
     @Test
-    void beforeSetPinChangeNeedsNoPin() throws Exception {
+    void beforeSetPinChangeIsRefused() throws Exception {
         SimCard c = new SimCard();
         assertEquals(0x9000, c.sw(GEN_KEY, 0, null));
-        assertEquals(0x9000, c.sw(SET_CHANGE, 0, change(4096)));
-        assertEquals(ST_CHANGE, c.slotState(0));
+        assertEquals(0x6A94, c.sw(SET_CHANGE, 0, change(4096)));
+        assertEquals(ST_KEYED, c.slotState(0));
     }
 }

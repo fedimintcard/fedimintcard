@@ -42,11 +42,11 @@ class NoAllocationTest {
      *
      * <p>{@code keysFor} builds one slot's key pair at that slot's first GEN_KEY and never again,
      * so it allocates at most {@code SLOTS} times in the applet's life: bounded, not a leak.
-     * {@code setPin} builds the PIN's work keys once, behind a null check, at the first SET_PIN, and
+     * {@code prepareSigner} builds the PIN's work keys once, behind a null check, at the first SET_PIN, and
      * there calls {@code chipMulInit}, which builds the signer's RSA cipher and key the same way.
      */
     static final Map<String, Set<String>> ALLOWED = Map.of(
-        "FedimintCardApplet.java", Set.of("FedimintCardApplet", "install", "<static>", "keysFor", "setPin", "attestInit", "fieldPInit"),
+        "FedimintCardApplet.java", Set.of("FedimintCardApplet", "install", "<static>", "keysFor", "prepareSigner", "attestInit", "fieldPInit"),
         "SchnorrHW.java", Set.of("SchnorrHW", "init", "chipMulInit"),
         "Secp256k1.java", Set.of("<static>"),
         "Opener.java", Set.of("Opener", "install"));
@@ -127,13 +127,13 @@ class NoAllocationTest {
 
     /**
      * The methods outside install time that may allocate do so a fixed number of times, each behind
-     * a null check: two key objects in {@code keysFor}, the work keys in {@code setPin}, the RSA
+     * a null check: two key objects in {@code keysFor}, the work keys in {@code prepareSigner}, the RSA
      * cipher and key in {@code chipMulInit}. One more allocation in any of them fails here.
      */
     @Test
     void theAllocationsAfterInstallAreTheOnesCounted() throws IOException {
         Map<String, Integer> want = Map.of(
-            "FedimintCardApplet.java:keysFor", 2, "FedimintCardApplet.java:setPin", 1, "SchnorrHW.java:chipMulInit", 2);
+            "FedimintCardApplet.java:keysFor", 2, "FedimintCardApplet.java:prepareSigner", 1, "SchnorrHW.java:chipMulInit", 2);
         Map<String, Integer> got = new TreeMap<>();
         for (String file : SOURCES) {
             String src = Files.readString(sourceDir().resolve(file), StandardCharsets.UTF_8);

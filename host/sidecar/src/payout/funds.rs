@@ -281,12 +281,16 @@ pub(crate) mod tests {
             short_id: None,
             detail: None,
             for_card: None,
+            target_commitment: None,
         }
     }
 
     pub(crate) fn pay(state: PayState, price: u64, received: Option<u64>, refunded: Option<u64>) -> PayRec {
         PayRec {
             pay_id: rand::random(),
+            origin_hash: None,
+            payer_key: None,
+            payer_attestation: None,
             client_ref: "c".into(),
             bolt11: "lnbcrt1".into(),
             payment_hash: "00".into(),

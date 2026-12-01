@@ -390,7 +390,7 @@ export type AppletProbe = 'none' | 'unkeyed' | 'keyed';
 export async function probeApplet(tx: Transceiver): Promise<AppletProbe> {
   const selected = await exchange(tx, selectApdu());
   if (selected.sw !== SW_OK) {
-    return 'none';
+    return selected.sw === 0x6a82 ? 'none' : 'keyed';
   }
   const slot0 = await exchange(tx, keyApdu(INS_GET_PUB, 0));
   if (slot0.sw === SW_CONDITIONS) {
@@ -409,20 +409,27 @@ export async function probeApplet(tx: Transceiver): Promise<AppletProbe> {
  */
 export type CardProbe =
   /** `old`: an applet before 4.0, which this build never installs over, keys or sets up. */
-  | {readonly kind: 'none' | 'unkeyed' | 'old'}
+  | {readonly kind: 'none' | 'unkeyed' | 'old' | 'differentVersion'}
   | {
       readonly kind: 'keyed';
       readonly slot0: readonly number[] | null;
       readonly pin: PinStatus | null;
     };
 
-export async function probeCard(tx: Transceiver): Promise<CardProbe> {
+export async function probeCard(tx: Transceiver, expectedMinor?: 0 | 1): Promise<CardProbe> {
   const selected = await exchange(tx, selectApdu());
   if (selected.sw !== SW_OK) {
-    return {kind: 'none'};
+    // Only an absent AID permits a new installation. A busy or truncated
+    // reply could belong to an issued card that still holds value.
+    return selected.sw === 0x6a82
+      ? {kind: 'none'}
+      : {kind: 'keyed', slot0: null, pin: null};
   }
   if (!isCurrentApplet(selected)) {
     return {kind: 'old'};
+  }
+  if (expectedMinor !== undefined && expectedMinor !== selected.body[1]) {
+    return {kind: 'differentVersion'};
   }
   const slot0 = await exchange(tx, keyApdu(INS_GET_PUB, 0));
   if (slot0.sw === SW_CONDITIONS) {
@@ -468,6 +475,7 @@ export interface OfflineSetup {
    * (`POST /registry/cards/:short_id/attestation`): the 65-byte point and
    * slot 0's x-only key in, the certificate out.
    */
+  readonly beforeCertificate?: (slot0: readonly number[]) => Promise<void>;
   readonly certify: (
     attestPub: readonly number[],
     slot0: readonly number[],
@@ -492,12 +500,12 @@ export interface OfflineSetup {
 }
 
 /**
- * Keys, then (applet 3.0) the offline limit and certificate, then the PIN. Each step is reported through `onStep` before its first
- * APDU, so the loop can name where the card is.
+ * Close a holder card with an unset PIN, or finish an existing 4.0 issuance
+ * with its batch PIN. Report progress before sending each group of commands.
  */
 export async function finishCard(
   tx: Transceiver,
-  pin: string,
+  pin: string | null,
   onStep: (step: SetupStep) => void = () => undefined,
   options: {
     /**
@@ -518,7 +526,7 @@ export async function finishCard(
     readonly offline?: OfflineSetup;
   } = {},
 ): Promise<SetupResult> {
-  if (!/^[0-9]{4,8}$/.test(pin)) {
+  if (pin !== null && !/^[0-9]{4,8}$/.test(pin)) {
     // Not a card's answer: the caller passed a PIN the applet would refuse.
     throw new Error('finishCard: the PIN must be 4 to 8 digits');
   }
@@ -551,9 +559,13 @@ export async function finishCard(
       reason: `SELECT of the applet answered ${hex(selected.sw)}`,
     };
   }
-  // Before any PIN command, and before anything is written: applet 4.0 only.
+  // Select and match the issuance policy before sending any setup write.
   if (!isCurrentApplet(selected)) {
     return {ok: false, step: 'select', sw: selected.sw, reason: OLD_APPLET, oldApplet: true};
+  }
+
+  if (selected.body[1] !== (pin === null ? 1 : 0)) {
+    return {ok: false, step: 'select', sw: null, reason: 'The batch PIN policy does not match this card version.'};
   }
 
   onStep('keys');
@@ -604,7 +616,12 @@ export async function finishCard(
   }
 
   onStep('attest');
-  const failed = await offlineSteps(tx, offline, keys[0]);
+  try {
+    await offline.beforeCertificate?.(keys[0]);
+  } catch (error) {
+    return attestFailed(null, 'Save the card issuance before continuing: ' + String(error), true);
+  }
+  const failed = await offlineSteps(tx, offline, keys[0], pin === null);
   if (failed) {
     return failed;
   }
@@ -621,12 +638,31 @@ export async function finishCard(
   // It is sealed to the PIN key, checked first: the certificate just written,
   // under the registry's key this tap gave the card, over this card's slot 0;
   // then GET_NONCE's binding under that certificate's attestation key.
-  onStep('setPin');
   const send = (apdu: readonly number[]) => exchange(tx, apdu);
   const trusted = await TrustedCard.check(send, offline.registryKey);
   if (!trusted.ok) {
-    return {ok: false, step: 'setPin', sw: trusted.sw, reason: trusted.reason};
+    return {ok: false, step: pin === null ? 'attest' : 'setPin', sw: trusted.sw, reason: trusted.reason};
   }
+  if (pin === null) {
+    const reply = await exchange(tx, stateApdu());
+    const state = reply.sw === SW_OK ? parseState(reply.body) : null;
+    const slotsClear = reply.body.slice(0, 32).every((slot, index) =>
+      index < keySlots ? slot === 1 : slot === 0 || slot === 1,
+    );
+    const limitMatches = limitApdu(offline.limitMsat).slice(5).every((b, index) => b === reply.body[40 + index]);
+    if (!state || !state.certLength || !state.registryKeySet || state.pinSet || !slotsClear || !limitMatches) {
+      return attestFailed(reply.sw, 'The card could not confirm that setup is closed and the holder PIN is unset.');
+    }
+    const trustedKey = await exchange(tx, [CLA, 0x46, 0, 0, 0]);
+    const key = offline.registryKey;
+    const compressed = [2 | (key[64] & 1), ...key.slice(1, 33)];
+    if (key.length !== 65 || key[0] !== 4 || trustedKey.sw !== SW_OK ||
+        trustedKey.body.length !== 33 || !compressed.every((byte, i) => byte === trustedKey.body[i])) {
+      return attestFailed(trustedKey.sw, 'This card trusts a different registry key. Keep it with the issuer.');
+    }
+    return {ok: true, keys, generated, slotCount: counted.count};
+  }
+  onStep('setPin');
   const asked = await CheckedPinKey.ask(send, trusted.trust);
   if (!asked.ok) {
     return {ok: false, step: 'setPin', sw: asked.sw, reason: asked.reason};
@@ -713,14 +749,18 @@ async function offlineSteps(
   tx: Transceiver,
   offline: OfflineSetup,
   slot0: readonly number[],
+  holder: boolean,
 ): Promise<SetupResult | null> {
-  const limit = await exchange(tx, limitApdu(offline.limitMsat));
-  if (limit.sw !== SW_OK) {
-    return attestFailed(limit.sw, `SET_LIMIT answered ${hex(limit.sw)}`);
-  }
   const state = await exchange(tx, stateApdu());
-  if (state.sw !== SW_OK || parseState(state.body) === null) {
-    return attestFailed(state.sw, `GET_STATE answered ${hex(state.sw)} with ${state.body.length} bytes, not ${STATE_LEN}`);
+  const parsed = state.sw === SW_OK ? parseState(state.body) : null;
+  if (!parsed) {
+    return attestFailed(state.sw, 'Could not read the card setup state.');
+  }
+  if (!(holder && parsed.registryKeySet && parsed.certLength > 0)) {
+    const limit = await exchange(tx, limitApdu(offline.limitMsat));
+    if (limit.sw !== SW_OK) {
+      return attestFailed(limit.sw, `SET_LIMIT answered ${hex(limit.sw)}`);
+    }
   }
   const certified = await certificateStep(tx, offline, slot0, state.body[56] !== 0);
   if (certified) {

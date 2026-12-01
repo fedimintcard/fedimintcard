@@ -4,6 +4,10 @@ An experiment in NFC cards for [Fedimint](https://github.com/fedimint/fedimint) 
 
 The card holds the spend keys for its Fedimint notes. When the holder pays, the card signs the spend and the till settles it with the federation.
 
+## Card 4.1 private candidate
+
+A newly issued card leaves Setup empty. Its holder chooses and confirms a PIN on a paired POS at the first top-up. Existing 4.0 cards keep their current PIN. [Top-up guide](docs/TOPUP.md)
+
 ## Card 4.0 merchant till
 
 The till holds the merchant's wallet. Use Till admin to join a federation, pair a POS phone, review sales and pay out the proceeds. POS can also load a customer's card from one Lightning payment, even when the till starts with an empty wallet. The customer reviews the card credit, fixed top-up fee and total before choosing **Show payment QR**. [Top-up guide](docs/TOPUP.md) · [Sales overview](docs/images/till/overview.png) · [Payouts](docs/images/till/payouts.png)

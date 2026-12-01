@@ -18,6 +18,7 @@
 //! that admits the job and cleared by the actor when the job is finished, so a client that
 //! disconnects mid-charge cannot let a second charge start while the first is in flight.
 
+pub mod holder_pin;
 pub(crate) mod quoted;
 
 use std::collections::HashSet;
@@ -108,6 +109,7 @@ pub fn classify(err: &anyhow::Error) -> Class {
                 OpsError::Changed(_) => c(409, "card_changed"),
                 OpsError::UnknownCard(_) => c(404, "unknown_card"),
                 OpsError::Unreachable(_) => c(502, "ops_unreachable"),
+                OpsError::Refused(409, m) if m == "the card belongs to a different federation or mint" => c(409, "wrong_federation"),
                 OpsError::Refused(..) => c(502, "ops_refused"),
             };
         }
@@ -118,6 +120,12 @@ pub fn classify(err: &anyhow::Error) -> Class {
         }
         if cause.downcast_ref::<fedimint_card_host_card::UntrustedCard>().is_some() {
             return c(403, "card_not_genuine");
+        }
+        if cause.downcast_ref::<crate::holder::WrongRecipient>().is_some() {
+            return c(409, "wrong_card");
+        }
+        if cause.downcast_ref::<holder_pin::Unclaimed>().is_some() {
+            return c(409, "holder_pin_required");
         }
         if let Some(f) = cause.downcast_ref::<SpendFault>() {
             return match f {
@@ -140,7 +148,7 @@ pub fn error_reply(err: &anyhow::Error) -> Reply {
     let class = classify(err);
     match class.code {
         // Said plainly, for the holder, as a phone says it.
-        "wrong_pin" | "pin_wait" | "old_card" | "sign_check_failed" => {
+        "wrong_pin" | "pin_wait" | "old_card" | "holder_pin_required" | "sign_check_failed" => {
             let r = fedimint_card_pos_core::refusal(err);
             let mut reply = Reply::fail(class.status, class.code, &r.detail);
             match class.code {
@@ -427,7 +435,12 @@ enum Job {
         client_ref: Option<String>,
         pin: Option<Vec<u8>>,
         link: Option<Link>,
-        online_only: bool,
+        payer: Option<(Arc<crate::pay::Pays>, u64)>,
+        reply: oneshot::Sender<Reply>,
+    },
+    HolderPin {
+        req: holder_pin::Request,
+        link: Link,
         reply: oneshot::Sender<Reply>,
     },
     Balance {
@@ -532,6 +545,32 @@ impl TillHandle {
         self
     }
 
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.federation_name.as_deref()
+    }
+    pub(crate) fn relay_address(&self) -> &str {
+        &self.relay
+    }
+    pub(crate) fn directory(&self) -> &Path {
+        &self.data_dir
+    }
+    pub(crate) fn has_record(&self, group: &str, reference: &str) -> Result<bool, Reply> {
+        if group == "pay" {
+            return Ok(self.pays().is_some_and(|p| p.store.lock().unwrap().by_ref(reference).is_some()));
+        }
+        if group == "topup" {
+            return Ok(self.topups().is_some_and(|p| p.store.lock().unwrap().by_ref(reference).is_some()));
+        }
+        if let Some(receipts) = self.ecash()
+            && receipts.load(reference).map_err(|_| Reply::fail(503, "wallet_records", "Cannot check the original receipt."))?.is_some()
+        {
+            return Ok(true);
+        }
+        Ok(self.sales.lock().unwrap().find_ref(reference).is_some()
+            || self.has_pending_ref(reference)
+            || self.inflight_ref().as_deref() == Some(reference)
+            || quoted::reserved(&self.data_dir, reference))
+    }
     pub(crate) fn wallet(&self) -> &Wallet {
         &self.wallet
     }
@@ -587,11 +626,18 @@ impl TillHandle {
         client_ref: String,
         pin: Option<Vec<u8>>,
         link: Option<Link>,
-        online_only: bool,
+        payer: (Arc<crate::pay::Pays>, u64),
     ) -> Reply {
         let cref = client_ref.clone();
-        run_job(self, Some((&cref, price)), |reply| Job::Charge { price, client_ref: Some(client_ref), pin, link, online_only, reply })
-            .await
+        run_job(self, Some((&cref, price)), |reply| Job::Charge {
+            price,
+            client_ref: Some(client_ref),
+            pin,
+            link,
+            payer: Some(payer),
+            reply,
+        })
+        .await
     }
 
     /// Settle the charge carrying `client_ref` through the actor without opening a card: an
@@ -788,7 +834,7 @@ async fn actor(
             Job::Charge { client_ref: Some(ref c), reply, .. } if crate::pos_ecash::reserved(&dir, c) => {
                 (reply, crate::pos_ecash::reserved_reply())
             }
-            Job::Charge { price, client_ref, pin, link, online_only, reply } => {
+            Job::Charge { price, client_ref, pin, link, payer, reply } => {
                 let r = match on_card(|| open_for(&opener, link.as_ref())) {
                     Ok(card) => {
                         cw.card = card;
@@ -796,25 +842,8 @@ async fn actor(
                         // A pay's charge: which card paid, so a refund goes back to it only. A card
                         // that cannot say is not charged: a charge with no known card could never
                         // be refunded.
-                        let short_id = match online_only.then(|| on_card(|| cw.card.get_pub(0))) {
-                            None => Ok(None),
-                            Some(Ok(k)) => Ok(Some(crate::ops::short_id_of(&k))),
-                            Some(Err(e)) => Err(e),
-                        };
-                        match short_id {
-                            Err(e) => {
-                                tracing::warn!("a pay's charge: the card's slot 0 key could not be read, so it was not charged: {e:#}");
-                                error_reply(&e)
-                            }
-                            Ok(short_id) => {
-                                let off = if online_only { None } else { off.as_deref() };
-                                let mut r = charge_job_for(&mut cw, ops.as_ref(), off, price, client_ref, &sales, short_id.clone()).await;
-                                if let (Some(c), Some(b)) = (short_id, r.body.as_object_mut()) {
-                                    b.insert("short_id".into(), json!(c));
-                                }
-                                r
-                            }
-                        }
+                        let off = if payer.is_some() { None } else { off.as_deref() };
+                        charge_for_payer(&mut cw, ops.as_ref(), off, price, client_ref, &sales, None, payer).await
                     }
                     Err(e) => {
                         // A repeat of an earlier attempt is answered from the till's records without a
@@ -828,6 +857,16 @@ async fn actor(
                         };
                         settled.unwrap_or_else(|| error_reply(&e))
                     }
+                };
+                (reply, r)
+            }
+            Job::HolderPin { req, link, reply } => {
+                let r = match on_card(|| open_for(&opener, Some(&link))) {
+                    Ok(card) => {
+                        cw.card = card;
+                        holder_pin::run(&mut cw, ops.as_ref(), req).await.unwrap_or_else(|e| error_reply(&e))
+                    }
+                    Err(e) => error_reply(&e),
                 };
                 (reply, r)
             }
@@ -975,12 +1014,20 @@ async fn topup_load_job(
         }
         Err(e) => return error_reply(&e),
     }
-    match topups.get(id) {
+    let (recipient, commitment) = match topups.get(id) {
         Some(t) if t.state == TopupState::Loaded => return Reply::ok(t.to_json()),
-        Some(t) if t.state == TopupState::Paid => {}
+        Some(t) if t.state == TopupState::Paid => (t.for_card, t.target_commitment),
         Some(t) => return topup_not_loadable(&t).unwrap_or_else(|| Reply::ok(t.to_json())),
         None => return unknown_topup(),
+    };
+    if recipient.is_some() && commitment.is_none() {
+        return Reply::fail(
+            409,
+            "topup_review_required",
+            "this older top-up names only a short card ID; the payment stays owed until its original recipient is verified",
+        );
     }
+    let loader = loader.for_recipient(recipient, commitment, None);
     let mut card = match on_card(|| open_for(opener, link)) {
         Ok(c) => c,
         Err(e) => return error_reply(&e),
@@ -1237,7 +1284,41 @@ pub async fn charge_job_for(
     sales: &Arc<Mutex<SalesStore>>,
     short_id: Option<String>,
 ) -> Reply {
-    let Some(ops) = ops else { return charge_with_card(cw, price, client_ref, sales, short_id).await };
+    charge_for_payer(cw, ops, off, price, client_ref, sales, short_id, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn charge_for_payer(
+    cw: &mut CardWallet,
+    ops: Option<&Ops>,
+    off: Option<&crate::offline::Offline>,
+    price: u64,
+    client_ref: Option<String>,
+    sales: &Arc<Mutex<SalesStore>>,
+    short_id: Option<String>,
+    payer: Option<(Arc<crate::pay::Pays>, u64)>,
+) -> Reply {
+    let charge = |cw: &mut CardWallet| -> Result<Option<String>> {
+        if let Some((pays, id)) = &payer {
+            let trust = cw.trusted_card()?;
+            let key = trust.slot0();
+            let full_key = key.to_string();
+            anyhow::ensure!(cw.store.state.slot_pubkey(0) == Some(full_key.as_str()), "paying card differs from its registered identity");
+            let operation = serde_json::to_vec(&("pay", id, price, &client_ref))?;
+            on_card(|| trust.prove_presence(cw.card.as_mut(), &operation))?;
+            pays.bind_payer(*id, &full_key, &trust.certificate().attest_key)?;
+            Ok(Some(crate::ops::short_id_of(&key)))
+        } else {
+            Ok(short_id.clone())
+        }
+    };
+    let Some(ops) = ops else {
+        let payer_id = match charge(cw) {
+            Ok(id) => id,
+            Err(e) => return error_reply(&e),
+        };
+        return charge_with_card(cw, price, client_ref, sales, payer_id).await;
+    };
     if let Some(bad) = validate_price(price) {
         return bad;
     }
@@ -1264,7 +1345,13 @@ pub async fn charge_job_for(
         // checked under it, so the job takes the kept key (or fetches it) first.
         // A new tap: the key is checked against this card, and a rotated one fetched.
         cw.cert_checked = false;
+        if let Err(e) = cw.require_current_card() {
+            return error_reply(&e);
+        }
         ops.check_cert_key(cw).await;
+        if let Err(e) = cw.trusted_card() {
+            return error_reply(&e);
+        }
         if let Some(held) = left_signing(off, client_ref.as_deref()) {
             return finish_left_signing(cw, ops, off, price, client_ref, sales, held).await;
         }
@@ -1282,8 +1369,8 @@ pub async fn charge_job_for(
             tracing::warn!("a charge a card left signing was not settled at this tap: {e:#}");
         }
         let mut sent = crate::offline::Sent::default();
-        crate::offline::report(off, ops, None, &mut sent).await;
-        mark_offline_sales(off, sales, &sent);
+        crate::offline::report(off, ops, &crate::pool::TillKeys::of(&cw.wallet), None, &mut sent).await;
+        mark_offline_losses(off, sales, &mut sent);
     }
     let base = match ops.attach(cw).await {
         Ok(b) => b,
@@ -1296,7 +1383,10 @@ pub async fn charge_job_for(
             return error_reply(&e);
         }
     };
-    let r = charge_with_card(cw, price, client_ref, sales, short_id).await;
+    let r = match charge(cw) {
+        Ok(id) => charge_with_card(cw, price, client_ref, sales, id).await,
+        Err(e) => error_reply(&e),
+    };
     Ops::finish(cw, base).await;
     r
 }
@@ -1401,6 +1491,28 @@ async fn offline_charge(
     Reply::ok(body)
 }
 
+pub(crate) fn offline_sale(c: &crate::offline::OfflineCharge) -> SaleRec {
+    SaleRec {
+        id: 0,
+        ts_unix_ms: c.ts_unix_ms,
+        price_msat: c.price_msat,
+        received_msat: 0,
+        overpaid_msat: c.overpay_msat,
+        fees_msat: c.fees_msat,
+        txid: c.txid.clone(),
+        inputs: c.inputs.iter().map(|i| SlotMsat { slot: i.slot, msat: i.amount_msat }).collect(),
+        change: c.change.iter().map(|ch| SlotMsat { slot: ch.slot, msat: ch.amount_msat }).collect(),
+        collection_pending: true,
+        client_ref: c.client_ref.clone(),
+        duration_ms: 0,
+        warnings: vec![],
+        offline: true,
+        double_spent: false,
+        rejected: false,
+        short_id: Some(c.short_id.clone()),
+    }
+}
+
 /// Record the sale of each charge a card left `signing` that this online charge finished
 /// ([`crate::offline::settle_left_signing`]), as [`offline_charge`] records the sale of a charge it
 /// takes (`offline`, its notes still to collect), before the charge is reported or the tap's own
@@ -1409,58 +1521,29 @@ async fn offline_charge(
 /// answers a sale already recorded. A failure is logged: the charge is queued either way.
 fn record_finished_sales(sales: &Mutex<SalesStore>, finished: &[crate::offline::OfflineCharge]) {
     for c in finished {
-        let rec = SaleRec {
-            id: 0,
-            ts_unix_ms: c.ts_unix_ms,
-            price_msat: c.price_msat,
-            received_msat: 0,
-            overpaid_msat: c.overpay_msat,
-            fees_msat: c.fees_msat,
-            txid: c.txid.clone(),
-            inputs: c.inputs.iter().map(|i| SlotMsat { slot: i.slot, msat: i.amount_msat }).collect(),
-            change: c.change.iter().map(|ch| SlotMsat { slot: ch.slot, msat: ch.amount_msat }).collect(),
-            collection_pending: true,
-            client_ref: c.client_ref.clone(),
-            duration_ms: 0,
-            warnings: vec![],
-            offline: true,
-            double_spent: false,
-            rejected: false,
-            short_id: Some(c.short_id.clone()),
-        };
+        let rec = offline_sale(c);
         if let Err(e) = sales.lock().unwrap().append(rec) {
             tracing::warn!("charge {}, finished at an online charge, not recorded in sales.json: {e:#}", c.txid);
         }
     }
 }
 
-/// Bring the sales of offline charges in line with what the sender found.
-fn mark_offline_sales(off: &crate::offline::Offline, sales: &Mutex<SalesStore>, sent: &crate::offline::Sent) {
-    let mut s = sales.lock().unwrap();
-    for t in &sent.double_spent {
-        if let Err(e) = s.update(t, |r| r.double_spent = true) {
-            tracing::warn!("marking sale {t} double spent: {e:#}");
+/// Reconcile durable queue losses even after a restart between the queue and sale writes.
+fn mark_offline_losses(off: &crate::offline::Offline, sales: &Mutex<SalesStore>, sent: &mut crate::offline::Sent) {
+    let losses: Vec<_> =
+        off.queue.lock().unwrap().file.charges.iter().filter(|c| c.state == crate::offline::ChargeState::DoubleSpent).cloned().collect();
+    let mut ledger = sales.lock().unwrap();
+    for c in losses {
+        if let Some(sale) = ledger.file.sales.iter().find(|sale| sale.txid == c.txid)
+            && sale.double_spent
+        {
+            continue;
+        }
+        let result = ledger.append(offline_sale(&c)).and_then(|_| ledger.update(&c.txid, |r| r.double_spent = true));
+        if let Err(e) = result {
+            sent.errors.push(format!("marking offline sale {} double spent: {e:#}", c.txid));
         }
     }
-    for t in &sent.rejected {
-        if let Err(e) = s.update(t, |r| r.rejected = true) {
-            tracing::warn!("marking sale {t} rejected: {e:#}");
-        }
-    }
-    for t in &sent.settled {
-        let r = s.update(t, |r| {
-            if r.collection_pending {
-                r.collection_pending = false;
-                if r.received_msat == 0 {
-                    r.received_msat = r.price_msat + r.overpaid_msat;
-                }
-            }
-        });
-        if let Err(e) = r {
-            tracing::warn!("settling sale {t}: {e:#}");
-        }
-    }
-    let _ = off;
 }
 
 /// The sender as one job: report queued charges, then settle reported ones through the
@@ -1468,11 +1551,11 @@ fn mark_offline_sales(off: &crate::offline::Offline, sales: &Mutex<SalesStore>, 
 pub async fn send_offline_job(cw: &mut CardWallet, ops: &Ops, off: &crate::offline::Offline, sales: &Arc<Mutex<SalesStore>>) -> Reply {
     ensure_hook(cw, sales);
     let mut sent = crate::offline::Sent::default();
-    crate::offline::report(off, ops, None, &mut sent).await;
-    crate::offline::settle(cw, off, ops, &mut sent).await;
+    crate::offline::report(off, ops, &crate::pool::TillKeys::of(&cw.wallet), None, &mut sent).await;
+    crate::offline::settle(cw, off, ops, sales, &mut sent).await;
     sync_sales(cw, sales);
     cw.recovered_cashouts.clear();
-    mark_offline_sales(off, sales, &sent);
+    mark_offline_losses(off, sales, &mut sent);
     Reply::ok(json!({
         "ok": true,
         "reported": sent.reported,
@@ -1489,7 +1572,7 @@ pub async fn card_balance_job(cw: &mut CardWallet, ops: Option<&Ops>, sales: &Ar
     let Some(ops) = ops else { return balance_job(cw, sales).await };
     let base = match ops.attach(cw).await {
         Ok(b) => b,
-        Err(e) => return error_reply(&e),
+        Err(e) => return e.downcast_ref::<holder_pin::Unclaimed>().map_or_else(|| error_reply(&e), |u| u.balance()),
     };
     let mut r = balance_job(cw, sales).await;
     // The card's id lets a top-up started from this screen fit the card's free slots.
@@ -1497,6 +1580,12 @@ pub async fn card_balance_job(cw: &mut CardWallet, ops: Option<&Ops>, sales: &Ar
         && r.status == 200
     {
         body.insert("short_id".into(), json!(link.short_id));
+        if let Ok(v) = cw.card.applet_version()
+            && matches!(v, fedimint_card_host_card::AppletVersion::V4_0 | fedimint_card_host_card::AppletVersion::V4_1)
+        {
+            body.insert("card_version".into(), json!(v.to_string()));
+            body.insert("holder_pin_required".into(), json!(false));
+        }
         // Slots with no key yet (split keying): room too, keyed by the tap that needs them.
         body.insert("unkeyed_slots".into(), json!(link.unkeyed));
     }
@@ -1878,6 +1967,8 @@ pub fn router(h: TillHandle) -> Router {
         .route("/v1/charge/confirm", post(quoted::confirm))
         .route("/v1/sales", get(sales_list))
         .route("/v1/card/balance", post(card_balance))
+        .route("/v1/card/first-pin", post(holder_pin::first))
+        .route("/v1/card/change-pin", post(holder_pin::change))
         .route("/v1/cards/precheck", post(cards_precheck))
         .route("/v1/cards/keySetup", post(cards_key_setup))
         .route("/v1/cards/issue", post(cards_issue))
@@ -2059,7 +2150,7 @@ async fn charge_on(h: &TillHandle, link: Option<Link>, body: Bytes) -> Reply {
         client_ref: req.client_ref,
         pin,
         link,
-        online_only: false,
+        payer: None,
         reply,
     })
     .await
@@ -2276,20 +2367,45 @@ async fn topup_create(h: &TillHandle, body: Bytes, fee_endpoint: bool) -> Reply 
     if let Err(r) = topup_ops_url(h) {
         return r;
     }
+    let ops = h.conn.lock().unwrap().ops.clone();
+    let Some(ops) = ops else { return Reply::fail(503, "ops_not_connected", "this till is not connected to a registry") };
+    match ops.client.registry_identity(crate::offline::PROBE_TIMEOUT).await {
+        Ok((Some(_), true)) => {}
+        Ok(_) => {
+            return Reply::fail(
+                503,
+                "registry_update_required",
+                "the registry must support certified card matching before issuing a top-up",
+            );
+        }
+        Err(e) => return Reply::fail(503, "ops_unreachable", format!("checking the registry before the invoice: {e}")),
+    }
+    let topup_id = crate::topup::new_id();
+    let mut commitment = None;
     let mut max_notes = crate::topup::MAX_TOPUP_NOTES;
-    if let Some(id) = req.short_id.as_deref() {
+    if let Some(id) = for_card.as_deref() {
         if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Reply::fail(400, "bad_request", "short_id must be 8 hex characters");
         }
-        let ops = h.conn.lock().unwrap().ops.clone();
-        let Some(ops) = ops else { return Reply::fail(503, "ops_not_connected", "this till is not connected to a registry") };
-        // Unkeyed slots (split keying) below 24 count as room: the load's tap keys them
-        // (`holder.rs`). `free_slots` lists no slot from 24 up.
-        let free = match ops.client.free_slots(id).await {
+        // A phone may load only keys already registered through a trusted reader.
+        let free = match ops.client.slots_for(id, Some(("X-Topup-Id", &topup_id))).await {
             Ok(f) if f.federation_id != h.wallet.federation_id().to_string() || f.mint_version != h.wallet.mint_version => {
                 return Reply::fail(409, "wrong_federation", "the card belongs to a different federation or mint");
             }
-            Ok(f) => (f.free.len() + f.unkeyed_slots.len()) as u32,
+            Ok(f) if f.holder_pin_required == Some(true) => {
+                return Reply::fail(409, "holder_pin_required", "choose the holder PIN before requesting an invoice");
+            }
+            Ok(f) => {
+                let Some(digest) = f.target_commitment.filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())) else {
+                    return Reply::fail(
+                        503,
+                        "registry_update_required",
+                        "the registry must confirm the target card before an invoice can be issued",
+                    );
+                };
+                commitment = Some(digest);
+                f.free.len() as u32
+            }
             Err(e) => return Reply::fail(503, "ops_unreachable", format!("the card's free slots: {e}")),
         };
         if free == 0 {
@@ -2325,7 +2441,7 @@ async fn topup_create(h: &TillHandle, body: Bytes, fee_endpoint: bool) -> Reply 
         return Reply::fail(503, "topup_quote_unavailable", "The payment window closed before the quote was ready. Request a fresh quote.");
     }
     let rec = TopupRec {
-        topup_id: crate::topup::new_id(),
+        topup_id,
         client_ref: req.client_ref,
         requested_msat: requested,
         amount_msat: amount,
@@ -2341,6 +2457,7 @@ async fn topup_create(h: &TillHandle, body: Bytes, fee_endpoint: bool) -> Reply 
         short_id: None,
         detail: None,
         for_card,
+        target_commitment: commitment,
     };
     if let Err(e) = t.store.lock().unwrap().insert(rec.clone()) {
         return error_reply(&e);
@@ -2404,7 +2521,7 @@ pub(crate) async fn sales_list(State(h): State<TillHandle>) -> Reply {
         .map(|r| {
             let settled = s.file.wallet_credits.get(&r.txid);
             json!({
-                "id": r.id, "ts_unix_ms": r.ts_unix_ms, "price_msat": r.price_msat,
+                "federation_id":h.wallet.federation_id().to_string(), "id": r.id, "ts_unix_ms": r.ts_unix_ms, "price_msat": r.price_msat,
                 "received_msat": settled.map_or(r.received_msat, |c| c.notes_msat), "overpaid_msat": r.overpaid_msat,
                 "wallet_credit_msat": settled.map(|c| c.wallet_credit_msat), "rejected": r.rejected,
                 "fees_msat": r.fees_msat, "txid": r.txid, "inputs": r.inputs,
@@ -2414,11 +2531,32 @@ pub(crate) async fn sales_list(State(h): State<TillHandle>) -> Reply {
             })
         })
         .collect();
+    let mut price = 0u64;
+    let mut received = 0u64;
+    // Historical collected receipts may lack a measured net wallet credit.
+    let mut credit = Some(0u64);
+    for row in &s.file.sales {
+        let measurement = s.file.wallet_credits.get(&row.txid);
+        let gross = measurement.map_or(row.received_msat, |c| c.notes_msat);
+        let (Some(p), Some(r)) = (price.checked_add(row.price_msat), received.checked_add(gross)) else {
+            return Reply::fail(500, "sales_total_overflow", "The sales totals exceed the supported amount range.");
+        };
+        price = p;
+        received = r;
+        if let Some(c) = credit {
+            if let Some(m) = measurement {
+                let Some(total) = c.checked_add(m.wallet_credit_msat) else {
+                    return Reply::fail(500, "sales_total_overflow", "The measured wallet credits exceed the supported amount range.");
+                };
+                credit = Some(total);
+            } else if gross > 0 {
+                credit = None;
+            }
+        }
+    }
     Reply::ok(json!({
-        "count": s.file.sales.len(),
-        "total_price_msat": s.file.sales.iter().map(|r| r.price_msat).sum::<u64>(),
-        "total_received_msat": s.file.sales.iter().map(|r| s.file.wallet_credits.get(&r.txid).map_or(r.received_msat, |c| c.notes_msat)).sum::<u64>(),
-        "sales": list,
+        "count": list.len(), "total_price_msat": price, "total_received_msat": received,
+        "total_wallet_credit_msat": credit, "sales": list,
     }))
 }
 
@@ -2520,55 +2658,230 @@ pub(crate) async fn serve_managed(
             crate::pos::token_path(&dir).display()
         );
     }
-    let sales = SalesStore::open(sales_path(&dir))?;
-    let claim = crate::claim::read_claim(&dir)?;
-    let (cfg, poll) = match (ops_url.clone(), ops_token) {
-        (Some(url), Some(token)) => (Some(OpsConfig { url, token }), false),
-        (None, Some(_)) => anyhow::bail!("--ops-token needs --ops-url"),
-        (_, None) => match crate::claim::read_ops(&dir)? {
-            Some(cfg) => {
-                if let Some(u) = ops_url.as_deref()
-                    && crate::claim::origin(u).ok() != crate::claim::origin(&cfg.url).ok()
-                {
-                    eprintln!(
-                        "note: using {} from {}, the registry that issued this till's token, not {u}",
-                        cfg.url,
-                        crate::claim::OPS_FILE
-                    );
-                }
-                (Some(cfg), true)
-            }
-            // No registry yet: watch for a claim anyway, so `till claim` works against a till
-            // that is already serving.
-            None => (None, true),
-        },
+    let auth = crate::pos::PosAuth {
+        token: pos_token.map(Arc::from),
+        pay_token: crate::pos::read_pay_token(&dir)?.map(Arc::from),
+        everywhere: require_pos_token,
     };
-    let report = if cfg.is_some() || poll { Some(crate::ops::FederationReport::of(&cw.wallet).await) } else { None };
-    let conn = match cfg {
-        Some(cfg) => {
-            let o = Ops::new(&cfg, &dir)?;
-            crate::ops::report_federation(&o.client, report.as_ref().expect("made above")).await;
-            eprintln!("card state from ops at {}", cfg.url);
-            Conn::new(OpsState::Connected { url: cfg.url.clone() }, Some(o))
-        }
-        None if ops_url.is_some() || claim.is_some() => {
-            let state = OpsState::of_claim(claim.as_ref(), ops_url.clone(), crate::claim::now_ms());
-            eprintln!("not connected to a registry yet ({}): card jobs are refused until a claim is approved", state.name());
-            let c = Conn::new(state, None);
-            c.lock().unwrap().default_url = ops_url.clone();
-            c
-        }
-        None => Conn::new(OpsState::Local, None),
-    };
-    let poller = poll.then(|| tokio::spawn(claim_poller(conn.clone(), dir.clone(), report, crate::claim::POLL_EVERY)));
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
-    let relay_for_jobs = relay.clone();
+    use futures::StreamExt as _;
+    let (actors, actors_rx) = futures::channel::mpsc::unbounded::<futures::future::LocalBoxFuture<'static, ()>>();
+    let run_actors = actors_rx.for_each_concurrent(None, |actor| actor);
+    let links = Arc::new(Links::default());
+    let mut tasks = WalletWorkers::default();
+    let root = start_wallet(cw, &relay, ops_url, ops_token, &opts, &auth, links.clone(), admin.clone(), None, &mut tasks, &actors).await?;
+    let portfolio = crate::portfolio::Portfolio::new(root.clone());
+    let active = admin.as_ref().map(|s| s.attach(&root));
+    let (joins, mut requests) = mpsc::channel(1);
+    if let Some(s) = &admin {
+        s.portfolio(&portfolio, joins.clone());
+    }
+    let slots = crate::portfolio::saved_wallets(&dir, &root.wallet.federation_id().to_string())?;
+    for id in slots {
+        portfolio.expect(&id);
+        let joins = joins.clone();
+        tasks.spawn(async move {
+            let _ = joins.send(crate::portfolio::OpenWallet::restore(id)).await;
+        });
+    }
+    let result = async {
+        let stop_state = admin.clone();
+        let stop = async move {
+            match stop_state {
+                Some(admin) => admin.stopping().await,
+                None => crate::admin::shutdown().await,
+            }
+        };
+        let app = portfolio.router();
+        let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop);
+        let server = std::future::IntoFuture::into_future(server);
+        tokio::pin!(server);
+        let manager = async {
+            while let Some(req) = requests.recv().await {
+                let crate::portfolio::OpenWallet { id, invite, answer } = req;
+                let open = async {
+                    if id == root.wallet.federation_id().to_string() || portfolio.get(&id).is_some() {
+                        anyhow::bail!("This wallet is already connected.");
+                    }
+                    let path = dir.join("wallets").join(&id);
+                    let primary = root.wallet.federation_id().to_string();
+                    let wallet = if Wallet::joined(&path).await? {
+                        Wallet::open(&path).await?
+                    } else {
+                        anyhow::ensure!(!crate::portfolio::committed(&dir, &primary, &id)?, "Restore this wallet from backup.");
+                        let invite = invite.as_deref().context("wallet needs its original invite")?;
+                        Wallet::join(&path, invite).await?
+                    };
+                    anyhow::ensure!(wallet.federation_id().to_string() == id, "The saved wallet belongs to a different federation.");
+                    crate::portfolio::record_wallet(&dir, &primary, &id)?;
+                    portfolio.expect(&id);
+                    let state = admin.as_ref().map(|s| s.for_wallet(path.clone()));
+                    let store = crate::state::StateStore::open(crate::wallet::state_path(&path))?;
+                    let child = CardWallet::new(wallet, store, Box::new(NoCard));
+                    let h = start_wallet(
+                        child,
+                        &relay,
+                        None,
+                        None,
+                        &opts,
+                        &auth,
+                        links.clone(),
+                        state.clone(),
+                        Some(root.conn()),
+                        &mut tasks,
+                        &actors,
+                    )
+                    .await?;
+                    if let Some(s) = &state {
+                        tasks.spawn(crate::payout::sweeper(s.clone()));
+                    }
+                    portfolio.add(h, state);
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if open.is_err() {
+                    tracing::warn!("Could not open additional federation wallet {id}.");
+                    if answer.is_none() && portfolio.get(&id).is_none() {
+                        // A restored federation can be offline when the till boots. Keep the wallet
+                        // listed and retry its existing database without blocking other wallets.
+                        let jobs = joins.clone();
+                        let retry_id = id.clone();
+                        tasks.spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            let _ = jobs.send(crate::portfolio::OpenWallet::restore(retry_id)).await;
+                        });
+                    }
+                }
+                if let Some(answer) = answer {
+                    let reply = match open {
+                        Ok(_) => Reply::ok(json!({"joined":true, "federation_id":id})),
+                        Err(_) => Reply::fail(409, "wallet_unavailable", "Check the federation invite and connectivity, then try again."),
+                    };
+                    let _ = answer.send(reply);
+                }
+            }
+        };
+        tokio::pin!(manager);
+        tokio::select! {
+            result = &mut server => result.context("serving POS"),
+            () = run_actors => Err(anyhow!("wallet actors stopped")),
+            () = &mut manager => Err(anyhow!("wallet manager stopped")),
+        }
+    }
+    .await;
+    // Retain one SDK handle until all the tasks that use it have stopped. Its
+    // destructor needs a working Tokio runtime and can deadlock during runtime teardown.
+    let mut clients = Vec::new();
+    for wallet in portfolio.handles() {
+        clients.push(wallet.wallet.client.clone());
+        if let Some(topups) = wallet.topups() {
+            topups.stop_watchers().await;
+        }
+    }
+    tasks.shutdown().await;
+    drop((active, root, portfolio));
+    for client in clients {
+        match Arc::try_unwrap(client) {
+            Ok(client) => client.shutdown().await,
+            Err(client) => {
+                // A detached operation can still hold the wallet after its HTTP request ends.
+                // Its journal is resumed at boot. Stop the SDK while its runtime is available.
+                client.executor().stop_executor();
+                if let Err(error) = client.task_group().clone().shutdown_join_all(Some(std::time::Duration::from_secs(30))).await {
+                    tracing::warn!(%error, "Fedimint client tasks did not finish during shutdown");
+                }
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_wallet(
+    cw: CardWallet,
+    relay: &str,
+    ops_url: Option<String>,
+    ops_token: Option<String>,
+    opts: &ServeOptions,
+    auth: &crate::pos::PosAuth,
+    links: Arc<Links>,
+    admin: Option<crate::admin::AdminState>,
+    parent: Option<SharedConn>,
+    supervisors: &mut WalletWorkers,
+    actors: &futures::channel::mpsc::UnboundedSender<futures::future::LocalBoxFuture<'static, ()>>,
+) -> Result<TillHandle> {
+    let dir = cw.store.path().parent().context("wallet data directory")?.to_owned();
+    let mut tasks = WalletWorkers::default();
+    let sales = SalesStore::open(sales_path(&dir))?;
+    let conn = if let Some(parent) = parent {
+        let report = FederationReport::of(&cw.wallet).await;
+        let child = Conn::new(OpsState::NotConnected { url: None }, None);
+        let mut last = None;
+        refresh_child(&parent, &child, &dir, &report, &mut last).await?;
+        let (parent, updated, dir) = (parent.clone(), child.clone(), dir.clone());
+        tasks.spawn(async move {
+            loop {
+                tokio::time::sleep(crate::claim::POLL_EVERY).await;
+                if refresh_child(&parent, &updated, &dir, &report, &mut last).await.is_err() {
+                    tracing::warn!("Additional wallet could not synchronize registry credentials.");
+                }
+            }
+        });
+        child
+    } else {
+        let claim = crate::claim::read_claim(&dir)?;
+        let (cfg, poll) = match (ops_url.clone(), ops_token) {
+            (Some(url), Some(token)) => (Some(OpsConfig { url, token }), false),
+            (None, Some(_)) => anyhow::bail!("--ops-token needs --ops-url"),
+            (_, None) => match crate::claim::read_ops(&dir)? {
+                Some(cfg) => {
+                    if let Some(u) = ops_url.as_deref()
+                        && crate::claim::origin(u).ok() != crate::claim::origin(&cfg.url).ok()
+                    {
+                        eprintln!(
+                            "note: using {} from {}, the registry that issued this till's token, not {u}",
+                            cfg.url,
+                            crate::claim::OPS_FILE
+                        );
+                    }
+                    (Some(cfg), true)
+                }
+                // No registry yet: watch for a claim anyway, so `till claim` works against a till
+                // that is already serving.
+                None => (None, true),
+            },
+        };
+        let report = if cfg.is_some() || poll { Some(crate::ops::FederationReport::of(&cw.wallet).await) } else { None };
+        let conn = match cfg {
+            Some(cfg) => {
+                let o = Ops::new(&cfg, &dir)?;
+                crate::ops::report_federation(&o.client, report.as_ref().expect("made above")).await;
+                eprintln!("card state from ops at {}", cfg.url);
+                Conn::new(OpsState::Connected { url: cfg.url.clone() }, Some(o))
+            }
+            None if ops_url.is_some() || claim.is_some() => {
+                let state = OpsState::of_claim(claim.as_ref(), ops_url.clone(), crate::claim::now_ms());
+                eprintln!("not connected to a registry yet ({}): card jobs are refused until a claim is approved", state.name());
+                let c = Conn::new(state, None);
+                c.lock().unwrap().default_url = ops_url.clone();
+                c
+            }
+            None => Conn::new(OpsState::Local, None),
+        };
+        if poll {
+            tasks.spawn(claim_poller(conn.clone(), dir.clone(), report, crate::claim::POLL_EVERY));
+        }
+        conn
+    };
+    let relay_for_jobs = relay.to_owned();
     let opener: CardOpener = Box::new(move || open_relay_card(&relay_for_jobs));
     let mut cw = cw;
     cw.card = Box::new(NoCard);
     // The card's clock: the newest block header, refreshed in the background.
     let headers = crate::clock::Headers::new(opts.esplora_url.clone(), &dir);
-    let header_task = headers.spawn(crate::clock::REFRESH_EVERY);
+    if let Some(task) = headers.spawn(crate::clock::REFRESH_EVERY) {
+        tasks.add(task);
+    }
     cw.headers = Some(headers.clone());
     cw.spares = opts.spares;
     let wallet = cw.wallet.clone();
@@ -2587,14 +2900,14 @@ pub(crate) async fn serve_managed(
             );
         }
     }
-    let (handle, actor) = new_with_conn(cw, relay.clone(), sales, opener, conn.clone()).await;
+    let (handle, actor) = new_with_conn(cw, relay.to_owned(), sales, opener, conn.clone()).await;
     let handle = handle.with_offline(offline.clone()).with_headers(headers);
     // The sender: while on ops, every so often, send what was taken offline (one job, never
     // while another is in flight).
-    let sender = {
+    {
         let h = handle.clone();
         let conn = conn.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 tokio::time::sleep(crate::offline::SEND_EVERY).await;
                 let on_ops = conn.lock().unwrap().ops.is_some();
@@ -2632,57 +2945,76 @@ pub(crate) async fn serve_managed(
         }
         None => handle,
     };
-    let sweeper = handle.pays().is_some().then(|| crate::pay::spawn_sweeper(handle.clone()));
+    if handle.pays().is_some() {
+        tasks.add(crate::pay::spawn_sweeper(handle.clone()));
+    }
     // Phone eCash (`/pos/ecash/*`): receipts a restart or a silent phone left open are finished in
     // the background, so their sales are recorded.
     let handle = handle.with_ecash();
-    let ecash_resolver = handle.ecash().map(crate::pos_ecash::spawn_resolver);
-    let (auth, handle) = match pos_token {
-        Some(t) if require_pos_token => ("POS token required on every request", handle.with_pos_token_everywhere(t)),
-        Some(t) => ("POS token required off loopback", handle.with_pos_token(Some(t))),
-        None => ("no POS token: loopback only", handle.with_pos_token(None)),
-    };
-    // A token with the pay scope only (`till pair --scope pay`).
-    let pay_token = crate::pos::read_pay_token(&dir)?;
-    let scoped = if pay_token.is_some() { "; a pay-scope token too" } else { "" };
-    let mut handle = handle.with_pay_token(pay_token);
-    handle.sweep_admin = admin.clone();
-    eprintln!("till service listening on http://{} (card relay {relay}; {auth}{scoped})", listener.local_addr()?);
-    // Ctrl-C, or SIGTERM from a service manager (StartOS, systemd): stop taking requests and
-    // let the ones in flight finish.
-    // A weak reference lets the admin listener borrow the live handle without holding the actor
-    // open after shutdown. Keep the strong reference in the server task's lifetime.
-    let active = admin.as_ref().map(|admin| admin.attach(&handle));
-    let stop = async move {
-        match admin {
-            Some(admin) => admin.stopping().await,
-            None => crate::admin::shutdown().await,
-        }
-    };
-    let server = tokio::spawn(std::future::IntoFuture::into_future(
-        axum::serve(listener, router(handle).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop),
-    ));
-    // The actor ends once the server has dropped the router (and with it every handle).
-    // The sender holds a handle, so it stops with the server, or the actor would never end.
-    let server = async {
-        let r = server.await;
-        drop(active);
-        sender.abort();
-        if let Some(s) = &sweeper {
-            s.abort();
-        }
-        if let Some(e) = &ecash_resolver {
-            e.abort();
-        }
-        r
-    };
-    let (served, ()) = tokio::join!(server, actor);
-    if let Some(p) = poller {
-        p.abort();
+    if let Some(e) = handle.ecash() {
+        tasks.add(crate::pos_ecash::spawn_resolver(e));
     }
-    if let Some(t) = header_task {
-        t.abort();
+    let mut handle = handle;
+    handle.links = links;
+    handle.pos_auth = auth.clone();
+    handle.sweep_admin = admin;
+    actors.unbounded_send(Box::pin(actor)).map_err(|_| anyhow!("wallet actors stopped"))?;
+    // Transfer ownership of the real task handles so shutdown can await their cancellation.
+    supervisors.0.append(&mut tasks.0);
+    Ok(handle)
+}
+
+async fn refresh_child(
+    parent: &SharedConn,
+    child: &SharedConn,
+    dir: &Path,
+    report: &FederationReport,
+    last: &mut Option<OpsConfig>,
+) -> Result<()> {
+    let (config, state) = {
+        let g = parent.lock().unwrap();
+        (g.ops.as_ref().map(|o| o.client.config()), g.state.clone())
+    };
+    if config != *last {
+        let ops = config.as_ref().map(|cfg| Ops::new(cfg, dir)).transpose()?;
+        if let Some(o) = &ops {
+            crate::ops::report_federation(&o.client, report).await;
+        }
+        child.lock().unwrap().ops = ops;
+        *last = config;
     }
-    served.context("till server task")??;
+    child.lock().unwrap().state = state;
     Ok(())
+}
+
+#[derive(Default)]
+struct WalletWorkers(Vec<tokio::task::JoinHandle<()>>);
+
+impl WalletWorkers {
+    fn add(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.0.retain(|worker| !worker.is_finished());
+        self.0.push(task);
+    }
+
+    fn spawn(&mut self, worker: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.add(tokio::spawn(worker));
+    }
+
+    async fn shutdown(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+        for task in self.0.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for WalletWorkers {
+    fn drop(&mut self) {
+        // Also covers workers started before a wallet failed to open.
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }

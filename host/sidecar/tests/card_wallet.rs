@@ -402,8 +402,21 @@ async fn cashout_produces_ecash_the_stock_client_reissues() -> anyhow::Result<()
     let other = f.fed.new_client().await;
     let other = Wallet::from_client(other).await?;
     other.mint()?.validate_notes(&oob)?;
-    let imp = other.import(&ecash).await?;
+    // Overlapping calls to receive the same normal export follow the same wallet operation.
+    // Each caller returns only after the recipient can see its eCash.
+    let receive = || async {
+        let imp = other.import(&ecash).await?;
+        let balance = other.balance_msat().await?;
+        anyhow::Ok((imp, balance))
+    };
+    let (a, b) = tokio::try_join!(receive(), receive())?;
+    assert_ne!(a.0.already, b.0.already);
+    let ((imp, first_balance), (again, replay_balance)) = if a.0.already { (b, a) } else { (a, b) };
     assert_eq!(imp.face.msats, face);
+    assert_eq!(again.face.msats, face);
+    assert_eq!(again.fee_msat, 0);
+    assert_eq!(first_balance, face - imp.fee_msat);
+    assert_eq!(replay_balance, first_balance);
     // Independent lower bound on that client's own reissue fees: one input fee per note.
     let fc = &other.mint_cfg.fee_consensus;
     let input_fees: u64 = oob.notes().iter_items().map(|(a, _)| fc.fee(a).msats).sum();
@@ -783,6 +796,9 @@ async fn slot_limits_follow_the_card_size() -> anyhow::Result<()> {
 struct Shared(Rc<RefCell<SoftCard>>);
 
 impl Card for Shared {
+    fn trusted_slot_keys(&self) -> bool {
+        self.0.borrow().trusted_slot_keys()
+    }
     fn gen_key(&mut self, slot: u8) -> anyhow::Result<XOnlyPublicKey> {
         self.0.borrow_mut().gen_key(slot)
     }

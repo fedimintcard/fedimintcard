@@ -115,7 +115,7 @@ class NoteSignatureTest {
         assertSw(0x9000, c.tx(GEN_KEY, 0, null));
         assertFalse((Boolean) c.field("registryKeySet"));
         Map<String, Object> before = c.persistent();
-        assertSw(0x6985, c.tx(SET_NOTE, 0, Registry.signed(c.slotX(0), noteData(1000))));
+        assertSw(0x6984, c.tx(SET_NOTE, 0, Registry.signed(c.slotX(0), noteData(1000))));
         assertEquals(before, c.persistent());
     }
 

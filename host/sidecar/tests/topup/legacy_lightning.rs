@@ -70,7 +70,8 @@ async fn v1_topup(fee_bearing: bool) -> Result<()> {
     let keys = (0..8).map(|i| card.gen_key(i)).collect::<Result<Vec<_>>>()?;
     fedimint_card_host_card::softkit::ready_for_pin(&mut card)?;
     fedimint_card_host_card::softkit::open_test_session(&mut card)?;
-    let registry = Arc::new(FakeRegistry::new(fed.id().to_string(), keys.iter().map(ToString::to_string).collect(), 7));
+    let identity = fedimint_card_host_card::softkit::test_trust(&mut card)?.identity();
+    let registry = Arc::new(FakeRegistry::new(identity, fed.id().to_string(), keys.iter().map(ToString::to_string).collect(), 7));
     let url = serve_registry(registry.clone()).await;
     let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut till = super::self_funded::start_till(dir.path(), &url, addr).await?;

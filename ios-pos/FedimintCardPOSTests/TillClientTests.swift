@@ -15,6 +15,48 @@ private func body(_ s: String) -> Data { Data(s.utf8) }
 final class TillClientTests: XCTestCase {
     let pairing = TillPairing(baseURL: "http://10.0.0.2:9877", token: "deadbeef")
 
+    func testHolderPINBindsScopePreservesLeadingZeroAndRejectsWrongReply() async throws {
+        let t = MockTransport()
+        let till = TillPairing(baseURL: "https://till.test", token: "test")
+        let client = TillClient(pairing: { till }, transport: t)
+        let wallet = String(repeating: "a", count: 64)
+        let binding = HolderPINBinding(shortID: "00001234", first: true, wallet: wallet, till: till.baseURL)
+        t.reply = .success(RawResponse(status: 200, body: body(#"{"ok":true,"short_id":"00001235","pin_set":true}"#)))
+        let pin = Pin(bytes: Array("0123".utf8))
+        let result = await client.setHolderPIN(binding, old: nil, new: pin, cardLink: "fresh")
+        XCTAssertTrue(pin.isWiped)
+        XCTAssertEqual(result, .uncertain)
+        let req = try XCTUnwrap(t.requests.first)
+        XCTAssertEqual(req.url.path, "/v1/card/first-pin")
+        XCTAssertEqual(req.headers["X-Fedimint-Wallet"], wallet)
+        XCTAssertEqual(req.headers["X-Card-Link"], "fresh")
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(req.body)) as? [String: String])
+        XCTAssertEqual(fields, ["short_id":"00001234", "new_pin":"0123"])
+        let changedTill = TillClient(pairing: { self.pairing }, transport: t)
+        _ = await changedTill.setHolderPIN(binding, old: nil, new: Pin(bytes: Array("5678".utf8)), cardLink: "fresh")
+        XCTAssertEqual(t.requests.count, 1)
+    }
+
+    func testFirstPINExplainsAMissingOrRejectedTillHeader() async throws {
+        let transport = MockTransport()
+        let till = TillPairing(baseURL: "https://till.test", token: "test")
+        let client = TillClient(pairing: { till }, transport: transport)
+        let binding = HolderPINBinding(shortID: "00001234", first: true, wallet: nil, till: till.baseURL)
+        for code in ["header_required", "header_rejected"] {
+            transport.reply = .success(RawResponse(status: 503, body: body(#"{"ok":false,"error":"\#(code)"}"#)))
+            let reply = await client.setHolderPIN(binding, old: nil, new: Pin(bytes: Array("0123".utf8)), cardLink: "fresh")
+            XCTAssertEqual(reply, .declined("Till needs a current Bitcoin header. Try again when the till is online."))
+        }
+    }
+
+    func testRefusesInvalidNewPINMetadataAndPreservesLegacyBalances() {
+        let legacy = body(#"{"ok":true,"live_msat":1234}"#)
+        guard case .read(let b) = TillParse.cardBalance(status: 200, body: legacy) else { return XCTFail() }
+        XCTAssertNil(b.holderPIN)
+        let wrong = body(#"{"ok":true,"short_id":"abcdef01","card_version":"4.0","holder_pin_required":true}"#)
+        guard case .failed = TillParse.cardBalance(status: 200, body: wrong) else { return XCTFail() }
+    }
+
     func testChargeSendsBearerLinkAndPinThenWipesPin() async throws {
         let t = MockTransport()
         t.reply = .success(RawResponse(status: 200, body: body(#"{"ok":true,"sale_id":7,"txid":"abcdef0123456789","price_msat":5000,"received_msat":5000,"overpaid_msat":0,"fees_msat":0,"inputs":[{"slot":0,"msat":8000}],"change":[{"slot":1,"msat":3000}],"collection_pending":false,"warnings":[],"duration_ms":900}"#)))

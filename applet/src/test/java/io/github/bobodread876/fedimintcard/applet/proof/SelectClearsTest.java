@@ -31,6 +31,7 @@ class SelectClearsTest {
         assertEquals(JCSystem.CLEAR_ON_DESELECT, c.transientClass("x"));
         assertEquals(JCSystem.CLEAR_ON_DESELECT, c.transientClass("tmp"));
         assertEquals(JCSystem.CLEAR_ON_DESELECT, c.transientClass("held"));
+        assertEquals(JCSystem.CLEAR_ON_DESELECT, c.transientClass("newPin"));
         dirty(c);
         c.applet().deselect();
         clean(c, "deselect()");

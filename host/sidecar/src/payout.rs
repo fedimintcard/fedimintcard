@@ -16,6 +16,7 @@
 
 pub mod backend;
 pub mod engine;
+pub mod fedi;
 pub mod fees;
 pub mod flash;
 pub mod funds;
@@ -53,6 +54,7 @@ const MAX_REQUEST_ID: usize = 64;
 pub fn router() -> Router<AdminState> {
     Router::new()
         .route("/admin/payout", get(status))
+        .route("/admin/payout/fedi", get(fedi::candidate).put(fedi::enable).delete(fedi::disable))
         .route("/admin/payout/flash-pair", post(flash::grant).delete(flash::revoke))
         .route("/admin/payout/register-pair", post(register::grant).delete(register::revoke))
         .route("/admin/payout/settings", put(settings))
@@ -78,7 +80,9 @@ pub async fn sweeper(state: AdminState) {
             // this pass only.
             let b = TillBackend::of(&h, state.dir());
             drop(h);
-            Engine { dir: state.dir(), backend: &b, fetch: &SafeFetch }.sweep(SWEEP_WAIT).await;
+            let engine = Engine { dir: state.dir(), backend: &b, fetch: &SafeFetch };
+            engine.sweep(SWEEP_WAIT).await;
+            fedi::worker(&engine, &b.wallet.federation_id().to_string()).await;
         }
         drop(one);
         tokio::time::sleep(SWEEP_EVERY).await;
@@ -324,6 +328,7 @@ async fn lightning(State(s): State<AdminState>, b: Bytes) -> Reply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EcashReq {
+    expected_federation_id: Option<String>,
     request_id: String,
     amount_sat: u64,
 }
@@ -338,6 +343,9 @@ async fn ecash(State(s): State<AdminState>, b: Bytes) -> Reply {
     }
     locked(s, move |s, b| async move {
         let e = Engine { dir: s.dir(), backend: &b, fetch: &SafeFetch };
+        if r.expected_federation_id.as_deref().is_some_and(|expected| expected != b.wallet.federation_id().to_string()) {
+            return Reply::fail(409, "different_federation", "This payout belongs to another federation wallet.");
+        }
         payout_reply(e.ecash(r.request_id, r.amount_sat, REQUEST_WAIT).await)
     })
     .await

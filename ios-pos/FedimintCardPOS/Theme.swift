@@ -91,9 +91,10 @@ struct BrandMark: View {
 
 struct GoldButtonStyle: ButtonStyle {
     var enabled = true
+    var labelSize: CGFloat = 20
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(Fig.extraBold(20))
+            .font(Fig.extraBold(labelSize))
             .foregroundStyle(Palette.night)
             .frame(maxWidth: .infinity, minHeight: 64)
             .background(RoundedRectangle(cornerRadius: 14).fill(configuration.isPressed ? Palette.goldDeep : Palette.gold))

@@ -10,6 +10,7 @@ pub mod ops;
 pub mod pay;
 pub mod payout;
 pub mod pool;
+pub mod portfolio;
 pub mod pos;
 pub mod pos_ecash;
 pub mod relay;

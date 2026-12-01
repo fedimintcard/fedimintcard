@@ -207,3 +207,18 @@ retries after 15 minutes (or the interval, if shorter).
 `POST /v1/cards/issue` (POS listener) now refuses with `409 holder_funds` an issue that would
 spend what the wallet holds for holders, and `503 obligations_unknown` when that cannot be read;
 a wallet that holds nothing for anyone issues as before.
+
+## Fedi wallet sweeps
+
+A wallet can send eCash directly to a verified Fedi recipient in the same federation. The merchant reviews the recipient and fingerprint in **Payouts → Fedi wallet payouts**. Threshold mode checks the available amount every minute. Interval mode first becomes due one interval after confirmation and schedules its next payout from confirmed receipt. Both use the wallet's existing reserve and deduct customer obligations, open payouts and the mint fee allowance.
+
+Configure the verified companion for each participating wallet in `fedi-companion.json` beside that wallet's `payout.json`. Set file mode `0600`. The JSON contains `endpoint` (plain HTTP with a numeric loopback address and explicit port) and `bearer_token`. Keep this file and the companion's device identity in the wallet's private backup. The companion checks the receiving device and encrypted room before sending. Merchants should compare the fingerprint with their intended recipient independently before confirming it.
+
+| Admin route | Result |
+| --- | --- |
+| `GET /admin/payout/fedi` | Returns the current schedule `revision`, `federation_id`, and verified `recipient` with `recipient_id`, `room_id`, and `recipient_fingerprint`. |
+| `PUT /admin/payout/fedi` | Confirm those exact fields as `federation_id`, `recipient`, and `revision`, together with `trigger` (`threshold` or `interval`), `threshold_sat`, and `interval_minutes` (15–10080). |
+| `DELETE /admin/payout/fedi` | Pauses new exports. eCash already exported continues to its original recipient. |
+| `GET /admin/payout` | Shows `fedi.schedule`, `pending`, `next_at_ms`, and any `problem` for the selected wallet. Completed payout records include `fedi_receipt` with the receiving operation ID. |
+
+Each transfer keeps the same eCash, sender operation and payout record across retries. The till records completion only when the verified companion confirms that Fedi reissued it and supplies the receiving operation ID. A changed recipient, room, device fingerprint or federation holds the transfer for review. While Fedi sweeps are enabled, automatic Lightning sweeps are unavailable for that wallet. The first Fedi activation upgrades the payout file to version 3. A prior build will refuse to process that file.

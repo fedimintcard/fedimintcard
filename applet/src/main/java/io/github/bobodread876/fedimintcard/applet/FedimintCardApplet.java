@@ -34,6 +34,9 @@ import javacardx.crypto.Cipher;
  * registry certifies at provisioning (ATTEST). The burn-then-answer order, the header clock and
  * attestation follow cashucard's applet (MIT, see NOTICE).
  *
+ * <p>4.1 closes setup when both the certificate and the registry key are present. The holder
+ * chooses the first PIN before the card accepts any value.
+ *
  * <pre>
  * CLA B0
  * 10 GEN_KEY     P1=slot P2=0|1 Lc=0  -> 32 bytes x-only pubkey. P2=1 re-keys a KEYED or SPENT slot (after VERIFY_PIN once a
@@ -55,8 +58,8 @@ import javacardx.crypto.Cipher;
  *                                        || wrong tries in a row (1) || askings owed (2) || anchored in this selection (1)
  *                                        || signer (1: bit 0 the chip's RSA path, bit 1 the nonce key in RAM)
  * 17 SET_CHANGE  P1=slot Lc=74        amount (8) || txid (32) || output index (2) || blinding key (32). A KEYED slot becomes CHANGE.
- *                                        After SET_PIN, only with this selection's PIN (6A94)
- * 18 SET_LIMIT   Lc=8                 the day's limit in msat (0: none). Only before SET_PIN
+ *                                        Only with this selection's PIN (6A94)
+ * 18 SET_LIMIT   Lc=8                 the day's limit in msat (0: none). Only before setup closes
  * 19 SET_HEADER  Lc=80                a Bitcoin block header -> now (4). Moves the clock if later, with enough work and
  *                                        not weak (6A93, nothing written). Before SET_PIN on a card with no value it is
  *                                        an anchor: the clock at its time, the day's window and spent cleared
@@ -138,7 +141,7 @@ public final class FedimintCardApplet extends Applet {
 
     /** SELECT answers this major and {@link #VERSION_MINOR}; see the class javadoc. */
     static final byte VERSION_MAJOR = 0x04;
-    static final byte VERSION_MINOR = 0x00;
+    static final byte VERSION_MINOR = 0x01;
 
     /** PIN size bounds (bytes; the applet never interprets them), and OwnerPIN's own counter, filled again before every try. */
     static final byte PIN_MIN = 4;
@@ -363,11 +366,7 @@ public final class FedimintCardApplet extends Applet {
     private static final short X_RED = 100;    // 40
     private final KeyPair gen;
     private final byte[] tmp;
-    /**
-     * CHANGE_PIN's new half, persistent (not cleared on deselect: it is zeroed at the end of every
-     * call that writes it). A transient array would be wiped by {@link #tryPin}'s cleanup, which
-     * clears {@link #tmp} along with the APDU buffer before the new PIN is written.
-     */
+    /** Holds the new PIN separately while tryPin wipes tmp and the APDU buffer. */
     private final byte[] newPin;
     private final SchnorrHW schnorr;
     private final OwnerPIN pin;
@@ -423,8 +422,7 @@ public final class FedimintCardApplet extends Applet {
         gen = new KeyPair(KeyPair.ALG_EC_FP, KeyBuilder.LENGTH_EC_FP_256);
         setParams((ECPrivateKey) gen.getPrivate(), (ECPublicKey) gen.getPublic());
         tmp = JCSystem.makeTransientByteArray((short) 65, JCSystem.CLEAR_ON_DESELECT);
-        // Install-time only, and persistent: see the field's comment.
-        newPin = new byte[PIN_MAX];
+        newPin = JCSystem.makeTransientByteArray(PIN_MAX, JCSystem.CLEAR_ON_DESELECT);
         schnorr = new SchnorrHW();
         schnorr.init();
         // Install-time only: OwnerPIN and the state byte are the applet's persistent PIN store.
@@ -480,9 +478,6 @@ public final class FedimintCardApplet extends Applet {
      * What a selection begins and ends with: no PIN given, no anchor, no stretch of the wait under
      * way, no live nonce, and nothing in the working arrays. They are CLEAR_ON_DESELECT, and are zeroed here as
      * well for a chip that keeps a same-package applet's transient memory across a SELECT.
-     * {@link #newPin} is persistent and zeroed at the end of every call that writes it; a PIN
-     * write torn inside the call can leave it, so it is zeroed here too, only when it is not
-     * already zero (a check costs no write).
      */
     private void newSelection() {
         pin.reset();
@@ -490,12 +485,7 @@ public final class FedimintCardApplet extends Applet {
         Util.arrayFillNonAtomic(x, (short) 0, X_LEN, (byte) 0);
         Util.arrayFillNonAtomic(tmp, (short) 0, (short) tmp.length, (byte) 0);
         Util.arrayFillNonAtomic(nonce, (short) 0, NONCE_LEN, (byte) 0);
-        for (short i = 0; i < PIN_MAX; i++) {
-            if (newPin[i] != 0) {
-                Util.arrayFillNonAtomic(newPin, (short) 0, PIN_MAX, (byte) 0);
-                break;
-            }
-        }
+        Util.arrayFillNonAtomic(newPin, (short) 0, PIN_MAX, (byte) 0);
     }
 
     /**
@@ -586,6 +576,12 @@ public final class FedimintCardApplet extends Applet {
             case INS_GET_CERT:
                 getCert(apdu, buf);
                 break;
+            case (byte) 0x46: // GET_REGISTRY_KEY, compressed P-256
+                if (apdu.setIncomingAndReceive() != 0) ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
+                registryPoint(buf);
+                apdu.setOutgoingAndSend((short) 0, (short) 33);
+                break;
+            case (byte) 0x45: // HOLDER_PIN_PROOF, same signed fields with a distinct domain
             case INS_ATTEST:
                 attestSign(apdu, buf);
                 break;
@@ -738,9 +734,7 @@ public final class FedimintCardApplet extends Applet {
         }
         try {
             waitOwed(buf);
-            if (apdu.setIncomingAndReceive() < len) {
-                ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
-            }
+            receiveExactly(apdu, len);
             if (unseal(buf, len) < 0) {
                 openingFailed(buf);
             }
@@ -757,9 +751,6 @@ public final class FedimintCardApplet extends Applet {
      * selection that sends it counts as having the PIN, so the host need not send VERIFY_PIN after it. An envelope that
      * does not open answers 6700, as a bad PIN block does, and writes nothing: no PIN is set, so there is no try to count.
      *
-     * Before anything is written, the signer's check of the chip's engines (6F00 for a chip that
-     * answers otherwise: such a card never takes a PIN, so never takes value). Just before the
-     * commit point, the signer's one-time set-up and the work keys the PIN's wait signs with.
      */
     private void setPin(APDU apdu, byte[] buf) {
         short len = lcOf(buf);
@@ -775,7 +766,7 @@ public final class FedimintCardApplet extends Applet {
         if (held[H_ANCHORED] == 0) {
             ISOException.throwIt(SW_NOT_ANCHORED);
         }
-        if (!registryKeySet || holdsValue()) {
+        if (!setupClosed() || holdsValue()) {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
         if (held[H_NONCE] == 0) {
@@ -783,30 +774,13 @@ public final class FedimintCardApplet extends Applet {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
         try {
-            // The signer's engine check: the chip's key agreement and point addition answer
-            // known points, or 6F00 before the receive and before any write.
-            schnorr.checkFraming(tmp, (short) 0);
-            if (apdu.setIncomingAndReceive() < len) {
-                ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
-            }
+            receiveExactly(apdu, len);
             if (unseal(buf, len) < 0) {
                 ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
             }
             short pl = unblockPin(buf, ISO7816.OFFSET_CDATA);
             // The same buffer as CHANGE_PIN's new half, which is only live inside a call.
             Util.arrayCopyNonAtomic(buf, ISO7816.OFFSET_CDATA, newPin, (short) 0, pl);
-            // The signer's test of the chip's product, once a life: a card takes SET_PIN once
-            // (a PIN set is never unset), and this is chipMul's one writer. Before the commit
-            // point, so a SET_PIN torn after it runs it again and none is set without it.
-            schnorr.chipMul = schnorr.chipMulInit();
-            // The work keys, after the signer's RSA objects (so a chip short of room for them
-            // fails here, loudly, not inside chipMulInit), and before the commit point: a SET_PIN
-            // torn after this makes them again, and no PIN is set without them. Built once.
-            if (workKeys == null) {
-                workKeys = new KeyPair(KeyPair.ALG_EC_FP, KeyBuilder.LENGTH_EC_FP_256);
-            }
-            setParams((ECPrivateKey) workKeys.getPrivate(), (ECPublicKey) workKeys.getPublic());
-            workKeys.genKeyPair();
             // The PIN write first, the state byte second: the state byte is the commit point, so
             // a tear before it leaves the card reading as not set and SET_PIN can run again.
             pin.update(newPin, (short) 0, (byte) pl);
@@ -843,17 +817,7 @@ public final class FedimintCardApplet extends Applet {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
         try {
-            // The whole data field is received here, before anything reads or wipes the buffer:
-            // `setIncomingAndReceive` may be called only once per process() (APDU spec), and on
-            // T=0 it "may return less than a full buffer of bytes". Reading only part of it would
-            // open bytes the card has not received yet (stale buffer content).
-            //
-            // Not covered by a test: jCardSim is T=1 and always delivers the full field, and it
-            // answers 6F00 to a command that ends with the APDU still partially received, so the
-            // truncation cannot be injected from outside. The check below is the guard.
-            if (apdu.setIncomingAndReceive() < lc) {
-                ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
-            }
+            receiveExactly(apdu, lc);
             if (unseal(buf, lc) < 0) {
                 openingFailed(buf);
             }
@@ -969,7 +933,6 @@ public final class FedimintCardApplet extends Applet {
 
     private void genKey(APDU apdu, byte[] buf) {
         short s = slot(buf, true);
-        keysFor(s);
         boolean overwrite = buf[ISO7816.OFFSET_P2] == 1;
         if (apdu.setIncomingAndReceive() != 0) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
@@ -977,9 +940,10 @@ public final class FedimintCardApplet extends Applet {
         // Slot 0's key is the one the certificate names, and a certificate is taken only once, before
         // the first SET_PIN. Re-keying slot 0 after SET_CERT would leave a card no host trusts and no
         // registry can certify again, so the re-key form refuses it, before anything is written.
-        if (overwrite && s == 0 && cert[0] != 0) {
+        if (overwrite && ((s == 0 && cert[0] != 0) || (setupClosed() && pinState != PIN_STATE_SET))) {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
+        keysFor(s);
         byte st = state[s];
         if (st != ST_EMPTY) {
             if (!overwrite) {
@@ -1011,6 +975,8 @@ public final class FedimintCardApplet extends Applet {
         ECPrivateKey gp = (ECPrivateKey) gen.getPrivate();
         boolean ok = false;
         try {
+            // A previous selection may have lost power just after clearKey.
+            setParams(gp, null);
             gen.genKeyPair();
             short len = gp.getS(tmp, (short) 0);
             // getS may strip leading zeros or add one on silicon: normalise to 32 bytes.
@@ -1032,8 +998,6 @@ public final class FedimintCardApplet extends Applet {
             // The generated scalar must not outlive this call, even on a throw.
             gp.clearKey();
             Util.arrayFillNonAtomic(tmp, (short) 0, (short) tmp.length, (byte) 0);
-            // clearKey may drop the domain parameters; restore them for the next genKeyPair.
-            setParams(gp, null);
             if (!ok) {
                 privs[s].clearKey();
                 setParams(privs[s], null);
@@ -1067,10 +1031,10 @@ public final class FedimintCardApplet extends Applet {
         // The gate comes first: without the PIN, a reader learns nothing about the slots.
         checkPinReady();
         short s = slot(buf, false);
-        short got = apdu.setIncomingAndReceive();
-        if (got != 32 || apdu.getIncomingLength() != 32) {
+        if (lcOf(buf) != 32) {
             ISOException.throwIt(ISO7816.SW_WRONG_LENGTH);
         }
+        receiveExactly(apdu, (short) 32);
         byte st = state[s];
         if (st == ST_SPENT) {
             // The one transaction this slot signed, asked again (an answer lost on the way): it
@@ -1205,6 +1169,9 @@ public final class FedimintCardApplet extends Applet {
      */
     private void setNote(APDU apdu, byte[] buf) {
         short s = slot(buf, false);
+        if (pinState != PIN_STATE_SET) {
+            ISOException.throwIt(SW_PIN_NOT_SET);
+        }
         short len = receiveAll(apdu);
         short sigLen = (short) (len - NOTE_LEN);
         if (len != apdu.getIncomingLength() || sigLen < 8 || sigLen > 72) {
@@ -1262,7 +1229,7 @@ public final class FedimintCardApplet extends Applet {
      */
     private void setChange(APDU apdu, byte[] buf) {
         short s = slot(buf, false);
-        if (pinState == PIN_STATE_SET && !pinGiven()) {
+        if (!pinGiven()) {
             ISOException.throwIt(SW_PIN_NEEDED);
         }
         receiveExactly(apdu, (short) (8 + OPEN_LEN));
@@ -1324,14 +1291,14 @@ public final class FedimintCardApplet extends Applet {
         // Whether this selection anchored the clock, and the signer: bit 0 the chip's RSA path
         // for the product, bit 1 a nonce key in RAM (the PIN's wait then writes nothing).
         buf[63] = held[H_ANCHORED];
-        buf[64] = (byte) ((schnorr.chipMul ? 1 : 0) | (schnorr.keyInRam() ? 2 : 0));
+        buf[64] = (byte) (4 | (schnorr.chipMul ? 1 : 0) | (schnorr.keyInRam() ? 2 : 0));
         apdu.setOutgoingAndSend((short) 0, STATE_LEN);
     }
 
     /** SET_LIMIT: the day's limit in msat, set at provisioning, before the PIN; 0 for none. */
     private void setLimit(APDU apdu, byte[] buf) {
         receiveExactly(apdu, (short) 8);
-        if (pinState != PIN_STATE_NOT_SET) {
+        if (pinState != PIN_STATE_NOT_SET || setupClosed()) {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
         Util.arrayCopy(buf, ISO7816.OFFSET_CDATA, clock, CK_LIMIT, (short) 8);
@@ -1527,6 +1494,31 @@ public final class FedimintCardApplet extends Applet {
         apdu.setOutgoingAndSend((short) 0, n);
     }
 
+    private void registryPoint(byte[] out) {
+        if (!registryKeySet) ISOException.throwIt(ISO7816.SW_RECORD_NOT_FOUND);
+        short n = registryKey.getW(out, (short) 0);
+        if (n == 65 && out[0] == 4) {
+            out[0] = (byte) (2 | (out[64] & 1));
+        } else if (n != 33 || (out[0] != 2 && out[0] != 3)) {
+            ISOException.throwIt(Secp256k1.SW_CRYPTO_ERROR);
+        }
+    }
+
+    private boolean setupClosed() {
+        return registryKeySet && cert[0] != 0;
+    }
+
+    /** Before the final setup write. A tear leaves setup open and the close step repeatable. */
+    private void prepareSigner() {
+        schnorr.checkFraming(tmp, (short) 0);
+        schnorr.chipMul = schnorr.chipMulInit();
+        if (workKeys == null) {
+            workKeys = new KeyPair(KeyPair.ALG_EC_FP, KeyBuilder.LENGTH_EC_FP_256);
+        }
+        setParams((ECPrivateKey) workKeys.getPrivate(), (ECPublicKey) workKeys.getPublic());
+        workKeys.genKeyPair();
+    }
+
     /** SET_CERT: the registry's certificate over this card's keys, once, before the PIN. */
     private void setCert(APDU apdu, byte[] buf) {
         short len = receiveAll(apdu);
@@ -1536,6 +1528,9 @@ public final class FedimintCardApplet extends Applet {
         beforePinAndCert();
         if (!attestMade) {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
+        }
+        if (registryKeySet) {
+            prepareSigner();
         }
         JCSystem.beginTransaction();
         Util.arrayCopy(buf, ISO7816.OFFSET_CDATA, cert, (short) 1, len);
@@ -1561,6 +1556,19 @@ public final class FedimintCardApplet extends Applet {
      * challenge or carried to another card. No PIN: a till checks a card before asking for one.
      */
     private void attestSign(APDU apdu, byte[] buf) {
+        boolean holderProof = buf[ISO7816.OFFSET_INS] == (byte) 0x45;
+        byte phase = buf[ISO7816.OFFSET_P1];
+        if (holderProof) {
+            if (phase < 0 || phase > 1 || buf[ISO7816.OFFSET_P2] != 0) {
+                ISOException.throwIt(ISO7816.SW_WRONG_P1P2);
+            }
+            if (!setupClosed() || (phase == 0 && (pinState != PIN_STATE_NOT_SET || holdsValue()))) {
+                ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
+            }
+            if (phase == 1) {
+                checkPinReady();
+            }
+        }
         receiveExactly(apdu, (short) 32);
         if (!attestMade || cert[0] == 0 || state[0] == ST_EMPTY) {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
@@ -1568,6 +1576,12 @@ public final class FedimintCardApplet extends Applet {
         // label (16) || challenge (32) || slot 0's x (32), assembled in the buffer from byte 128
         short m = (short) 128;
         Util.arrayCopyNonAtomic(ATTEST_LABEL, (short) 0, buf, m, (short) 16);
+        if (holderProof) {
+            // "fedimintcard/pn0" or "fedimintcard/pn1"; ordinary ATTEST cannot sign either.
+            buf[(short) (m + 13)] = 'p';
+            buf[(short) (m + 14)] = 'n';
+            buf[(short) (m + 15)] = (byte) ('0' + phase);
+        }
         Util.arrayCopyNonAtomic(buf, ISO7816.OFFSET_CDATA, buf, (short) (m + 16), (short) 32);
         short n = pubs[0].getW(tmp, (short) 0);
         if (!((n == 65 && tmp[0] == 0x04) || (n == 33 && (tmp[0] == 0x02 || tmp[0] == 0x03)))) {
@@ -1575,18 +1589,28 @@ public final class FedimintCardApplet extends Applet {
         }
         Util.arrayCopyNonAtomic(tmp, (short) 1, buf, (short) (m + 48), (short) 32);
         ecdsa.init(attest.getPrivate(), Signature.MODE_SIGN);
-        short sl = ecdsa.sign(buf, m, (short) 80, buf, (short) 0);
+        short sl;
+        if (holderProof) {
+            registryPoint(tmp);
+            ecdsa.update(buf, m, (short) 80);
+            sl = ecdsa.sign(tmp, (short) 0, (short) 33, buf, (short) 0);
+        } else {
+            sl = ecdsa.sign(buf, m, (short) 80, buf, (short) 0);
+        }
         apdu.setOutgoingAndSend((short) 0, sl);
     }
 
     /** SET_REGISTRY_KEY: the registry's P-256 certificate key, at provisioning, before the PIN. */
     private void setRegistryKey(APDU apdu, byte[] buf) {
         receiveExactly(apdu, (short) 65);
-        if (pinState != PIN_STATE_NOT_SET) {
+        if (pinState != PIN_STATE_NOT_SET || setupClosed()) {
             ISOException.throwIt(ISO7816.SW_CONDITIONS_NOT_SATISFIED);
         }
         if (buf[ISO7816.OFFSET_CDATA] != 0x04) {
             ISOException.throwIt(ISO7816.SW_WRONG_DATA);
+        }
+        if (cert[0] != 0) {
+            prepareSigner();
         }
         try {
             registryKey.setW(buf, ISO7816.OFFSET_CDATA, (short) 65);
@@ -1639,9 +1663,11 @@ public final class FedimintCardApplet extends Applet {
         byte st = state[s];
         if (st == ST_SPENT
             && Util.arrayCompare(buf, txid, spentHash, (short) (s * 32), (short) 32) == 0) {
+            // A rollback must restore the signed hash together with ST_SPENT.
+            Util.arrayFillNonAtomic(tmp, (short) 0, (short) 32, (byte) 0);
             JCSystem.beginTransaction();
             state[s] = ST_NOTE;
-            Util.arrayFillNonAtomic(spentHash, (short) (s * 32), (short) 32, (byte) 0);
+            Util.arrayCopy(tmp, (short) 0, spentHash, (short) (s * 32), (short) 32);
             JCSystem.commitTransaction();
             Util.arrayFillNonAtomic(spentSig, (short) (s * 64), (short) 64, (byte) 0);
         } else if (st == ST_CHANGE

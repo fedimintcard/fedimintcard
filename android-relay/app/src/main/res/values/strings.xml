@@ -25,6 +25,8 @@
     <string name="hold_card">Hold the card to the phone</string>
     <string name="reading_card">Reading… keep the card on the phone</string>
     <string name="charge_card">Charge card</string>
+    <string name="choose_card_pin">Choose card PIN</string>
+    <string name="choose_card_pin_detail">Choose your PIN before adding money to this card.</string>
     <string name="top_up_card">Top up card</string>
     <string name="load_waiting_top_up">Load waiting top-up · %1$s sats</string>
     <string name="top_up">Top up</string>
@@ -45,4 +47,5 @@
         <item quantity="one">%d sale</item>
         <item quantity="other">%d sales</item>
     </plurals>
+    <string name="change_holder_pin">Change PIN</string>
 </resources>

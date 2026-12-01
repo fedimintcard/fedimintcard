@@ -17,7 +17,8 @@ use crate::state::write_private_json;
 pub const PAYOUT_FILE: &str = "payout.json";
 // Versions before 2 ignore unknown fields. A file containing a recipient pin
 // must make those older binaries refuse payout processing after a downgrade.
-pub const PAYOUT_VERSION: u32 = 2;
+pub const PAYOUT_VERSION: u32 = 3;
+const FLASH_VERSION: u32 = 2;
 const LEGACY_VERSION: u32 = 1;
 
 /// 21 million BTC, in sats.
@@ -250,6 +251,8 @@ pub struct SweepQuote {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fedi_receipt: Option<super::fedi::Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep_quote: Option<SweepQuote>,
     pub id: String,
     pub kind: Kind,
@@ -306,6 +309,7 @@ impl Record {
         };
         Self {
             sweep_quote: None,
+            fedi_receipt: None,
             id: format!("po_{}", hex::encode(rand::random::<[u8; 8]>())),
             kind,
             origin,
@@ -385,14 +389,22 @@ impl Record {
         if self.kind == Kind::Ecash {
             v["delivered_at_ms"] = json!(self.delivered_at_ms);
             if include_notes
+                && !super::fedi::owns(self.request_id.as_deref())
                 && matches!(self.state, State::Exported | State::Reclaiming)
                 && let Some(n) = &self.notes
             {
+                if let Some(operation_id) = &self.operation_id {
+                    v["sender_operation_id"] = json!(operation_id);
+                }
                 v["notes"] = json!(n);
             }
         }
         if let Some(f) = self.federation_fee_msat {
             v["federation_fee_sat"] = json!(f.div_ceil(1000));
+        }
+        if super::fedi::owns(self.request_id.as_deref()) {
+            v["fedi_managed"] = json!(true);
+            v["fedi_receipt"] = json!(self.fedi_receipt);
         }
         if let Some(d) = &self.detail {
             v["detail"] = json!(d);
@@ -403,6 +415,8 @@ impl Record {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayoutFile {
+    #[serde(default)]
+    pub fedi: super::fedi::Sweeps,
     pub version: u32,
     #[serde(default)]
     pub settings: Settings,
@@ -488,13 +502,23 @@ impl PayoutStore {
     pub fn commit(&mut self, f: impl FnOnce(&mut PayoutFile)) -> Result<()> {
         let before = self.file.clone();
         f(&mut self.file);
+        if self.file.fedi.schedule.is_some() && self.file.settings.mode.auto() && self.file.destination.is_some() {
+            self.file = before;
+            bail!("pause Fedi payouts before enabling automatic Lightning payouts");
+        }
         // The one canonical automatic setting: every writer goes through here, so every change
         // of it is counted, whoever made it. Writers never set the counter themselves.
         self.file.auto_revision = before.auto_revision;
         if before.settings.mode.auto() != self.file.settings.mode.auto() {
             self.file.auto_revision = before.auto_revision.saturating_add(1);
         }
-        self.file.version = if self.file.flash_grant.is_some() { PAYOUT_VERSION } else { LEGACY_VERSION };
+        self.file.version = if before.version >= PAYOUT_VERSION || self.file.fedi.schedule.is_some() || self.file.fedi.pending.is_some() {
+            PAYOUT_VERSION
+        } else if self.file.flash_grant.is_some() {
+            FLASH_VERSION
+        } else {
+            LEGACY_VERSION
+        };
         if let Err(e) = write_private_json(&self.path, &self.file) {
             self.file = before;
             return Err(e);

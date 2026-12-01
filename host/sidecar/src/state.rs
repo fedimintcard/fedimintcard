@@ -105,6 +105,10 @@ pub struct PendingTx {
     /// bytes again, and sends only once ops has taken them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ops_unconfirmed: bool,
+    /// This exact `tx_hex` received a definitive federation rejection. Saved before sending
+    /// the conditional registry outcome so a restart can finish the same outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub federation_rejected: bool,
     /// Nonces (hex) of the card notes it spends.
     #[serde(default)]
     pub inputs: Vec<String>,
@@ -112,6 +116,9 @@ pub struct PendingTx {
     /// record, so a repeat of the ref can always find its transaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
+    /// Face acknowledged by the wallet, saved together with removal of its collection secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_msat: Option<u64>,
     /// What the sale looked like when it was built, so a sale recovered later is complete.
     #[serde(default)]
     pub price_msat: u64,
@@ -299,6 +306,8 @@ pub struct Tombstone {
     pub client_ref: String,
     pub txid: String,
     pub price_msat: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_msat: Option<u64>,
     pub accepted: bool,
     #[serde(default)]
     pub ts_unix_ms: u64,

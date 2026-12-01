@@ -54,7 +54,9 @@ class TearHarnessTest {
         final AID aid = AIDUtil.create(AID_HEX);
         final Object applet;
 
-        Card() throws Exception {
+        Card() throws Exception { this(true); }
+
+        Card(boolean certify) throws Exception {
             TearHook.reset();
             sim.installApplet(aid, cls());
             applet = rt.appletAt(aid);
@@ -62,7 +64,7 @@ class TearHarnessTest {
             select();
             // the provisioning a sealed SET_PIN needs: the PIN key (ATTEST_INIT) and a certificate (GET_NONCE)
             assertEquals(0x9000, tx(0x30, 0, null).getSW(), "ATTEST_INIT");
-            assertEquals(0x9000, tx(0x31, 0, new byte[] { (byte) 0xCE, (byte) 0xCE }).getSW(), "SET_CERT");
+            if (certify) assertEquals(0x9000, tx(0x31, 0, new byte[] { (byte) 0xCE, (byte) 0xCE }).getSW(), "SET_CERT");
         }
 
         /** The host's side of the sealed PIN (Sealer): a test's P1 00 PIN commands go sealed. */

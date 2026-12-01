@@ -4,7 +4,7 @@ import java.util.UUID
 
 enum class ErrorKind {
     BAD_REQUEST, BUSY, NO_CARD, RELAY_UNREACHABLE, CARD_ERROR, INSUFFICIENT, NOTES_HELD, NO_EXACT_PLAN,
-    DECLINED, UNDECIDED, RECOVERING, CONFLICT, PIN_REQUIRED, WRONG_PIN, PIN_WAIT, OLD_CARD, SIGN_CHECK_FAILED, CARD_CHANGED,
+    DECLINED, UNDECIDED, RECOVERING, CONFLICT, HOLDER_PIN_REQUIRED, PIN_REQUIRED, WRONG_PIN, PIN_WAIT, OLD_CARD, SIGN_CHECK_FAILED, CARD_CHANGED,
     UNKNOWN_CARD, OPS_UNREACHABLE, OPS_REFUSED, WRONG_FEDERATION, OFFLINE_NO_CHANGE_ROOM, INTERNAL, UNKNOWN, TILL_UNREACHABLE, TIMEOUT_UNKNOWN,
     OFFLINE_NOT_READY, OFFLINE_KIT_EXPIRED, OFFLINE_CAP_REACHED, OFFLINE_NOTE_INVALID, OFFLINE_POOL_EXHAUSTED,
     OFFLINE_UNSUPPORTED_CARD, CARD_NOT_GENUINE, CARD_LIMIT,
@@ -45,7 +45,15 @@ enum class ErrorKind {
     }
 }
 
+enum class HolderPINStep(val title: String) {
+    OLD("Enter your current PIN"), NEW("Choose your new PIN"), CONFIRM("Confirm your new PIN")
+}
+
 sealed class PosState {
+    data class HolderEntry(val step: HolderPINStep, val mismatch: Boolean = false) : PosState()
+    object HolderWaiting : PosState()
+    data class HolderWriting(val job: Int) : PosState()
+    data class HolderFinished(val message: String) : PosState()
     object Entering : PosState()
     /**
      * The holder types the PIN for [priceMsat]. The digits are in [PosFlow.pinPad], never here.
@@ -99,7 +107,10 @@ sealed class PosState {
         val waiting: WaitingTopUp? = null,
         val strandedMsat: Long = 0,
         val strandedUntilMs: Long? = null,
-    ) : PosState()
+        val holder: HolderPINBinding? = null,
+    ) : PosState() {
+        val needsFirstPIN: Boolean get() = holder?.first == true
+    }
     /** The read failed; [detail] is the till's own words, kept for diagnosis and never shown. */
     data class BalanceFailed(val problem: BalanceProblem, val detail: String = "") : PosState()
 
@@ -191,6 +202,8 @@ sealed class PosEvent {
     object ChargeCardPressed : PosEvent()
     /** On the balance screen: top up this card. */
     object TopUpPressed : PosEvent()
+    object ChangePINPressed : PosEvent()
+    data class HolderResult(val job: Int, val result: HolderPINReply) : PosEvent()
     /** On the top-up keypad. */
     object CreateInvoicePressed : PosEvent()
     object ShowInvoicePressed : PosEvent()
@@ -209,6 +222,7 @@ sealed class PosEffect {
     data class StartCharge(val chargeId: Int, val priceMsat: Long, val clientRef: String, val pin: Pin? = null) : PosEffect()
     /** Ask the till to read the card now on the phone. */
     data class StartBalanceRead(val readId: Int) : PosEffect()
+    data class SetHolderPIN(val job: Int, val binding: HolderPINBinding, val old: Pin?, val new: Pin) : PosEffect()
     /** `POST /v1/topup/fee-inclusive`. */
     data class CreateTopUp(val createId: Int, val amountMsat: Long, val clientRef: String, val shortId: String? = null) : PosEffect()
     /** `POST /v1/topup/{id}/load` over the card now on the phone. */
@@ -229,6 +243,10 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
     /** The card a top-up is for (from the balance read that started it), sent with every create. */
     var topUpCard: String? = null
         private set
+    var holder: HolderPINBinding? = null
+        private set
+    private var oldHolderPIN: Pin? = null
+    private var newHolderPIN: Pin? = null
     val pinPad = PinPad()
     /** The confirmed PIN between the pad and the charge request; handed to [PosEffect.StartCharge]. */
     private var heldPin: Pin? = null
@@ -259,10 +277,14 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
         }
 
     /** True while any PIN digits are typed on the pad or held for the card. */
-    val holdsPin: Boolean get() = heldPin != null || pinPad.length > 0
+    val holdsPin: Boolean get() = heldPin != null || pinPad.length > 0 || oldHolderPIN != null || newHolderPIN != null
 
     /** Wipes whatever PIN is typed or held. */
     private fun dropPin() {
+        oldHolderPIN?.wipe()
+        newHolderPIN?.wipe()
+        oldHolderPIN = null
+        newHolderPIN = null
         pinPad.clear()
         heldPin?.wipe()
         heldPin = null
@@ -275,7 +297,8 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
 
     /** What the Android back button should do in the current state (null = swallow it). */
     fun systemBack(): PosEvent? = when (val s = state) {
-        is PosState.WaitingForCard -> PosEvent.CancelPressed
+        is PosState.HolderEntry, PosState.HolderWaiting, is PosState.WaitingForCard -> PosEvent.CancelPressed
+        is PosState.HolderFinished -> PosEvent.DonePressed
         is PosState.EnteringPin -> PosEvent.CancelPressed
         is PosState.Receipt -> PosEvent.NewSalePressed
         is PosState.Error -> if (s.unresolvedRef != null) null else PosEvent.BackPressed
@@ -301,9 +324,79 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
         return listOf(PosEffect.LoadTopUp(id, t.topupId))
     }
 
+    private fun holderPIN(e: PosEvent, s: PosState): List<PosEffect>? {
+        when {
+            e === PosEvent.TopUpPressed && s is PosState.BalanceShown && s.holder?.first == true -> {
+                dropPin()
+                holder = s.holder
+                state = PosState.HolderEntry(HolderPINStep.NEW)
+            }
+            e === PosEvent.ChangePINPressed && s is PosState.BalanceShown && s.holder?.first == false -> {
+                dropPin()
+                holder = s.holder
+                state = PosState.HolderEntry(HolderPINStep.OLD)
+            }
+            e === PosEvent.PinConfirmed && s is PosState.HolderEntry -> {
+                val entered = pinPad.take() ?: return emptyList()
+                when (s.step) {
+                    HolderPINStep.OLD -> {
+                        oldHolderPIN = entered
+                        state = PosState.HolderEntry(HolderPINStep.NEW)
+                    }
+                    HolderPINStep.NEW -> {
+                        newHolderPIN = entered
+                        state = PosState.HolderEntry(HolderPINStep.CONFIRM)
+                    }
+                    HolderPINStep.CONFIRM -> {
+                        var match = false
+                        newHolderPIN?.withChars { a -> entered.withChars { match = a.contentEquals(it) } }
+                        entered.wipe()
+                        if (match) state = PosState.HolderWaiting
+                        else {
+                            dropPin()
+                            state = PosState.HolderEntry(if (holder?.first == true) HolderPINStep.NEW else HolderPINStep.OLD, true)
+                        }
+                    }
+                }
+            }
+            e === PosEvent.CardPresent && s === PosState.HolderWaiting -> {
+                val binding = holder ?: return emptyList()
+                val chosen = newHolderPIN ?: return emptyList()
+                val old = oldHolderPIN
+                newHolderPIN = null
+                oldHolderPIN = null
+                val job = ++nextId
+                state = PosState.HolderWriting(job)
+                return listOf(PosEffect.SetHolderPIN(job, binding, old, chosen))
+            }
+            e is PosEvent.HolderResult && s is PosState.HolderWriting && e.job == s.job -> {
+                dropPin()
+                if (e.result === HolderPINReply.Confirmed && holder?.first == true) {
+                    topUpCard = holder?.shortId
+                    topUpPad.clear()
+                    state = PosState.TopUpEntering
+                } else {
+                    state = PosState.HolderFinished(when (val r = e.result) {
+                        HolderPINReply.Confirmed -> "Your PIN has changed."
+                        is HolderPINReply.Declined -> r.message
+                        HolderPINReply.Uncertain -> "Check the balance again. If the card still needs its first PIN, enter the one you just chose."
+                    })
+                }
+            }
+            (e === PosEvent.Backgrounded || e === PosEvent.CancelPressed || e === PosEvent.BackPressed) &&
+                (s is PosState.HolderEntry || s === PosState.HolderWaiting || s is PosState.HolderWriting) -> {
+                dropPin()
+                state = PosState.Entering
+            }
+            (e === PosEvent.DonePressed || e === PosEvent.BackPressed) && s is PosState.HolderFinished -> state = PosState.Entering
+            else -> return null
+        }
+        return emptyList()
+    }
+
     private fun topUp(e: PosEvent, s: PosState): List<PosEffect>? {
         when {
-            e is PosEvent.TopUpPressed && s is PosState.BalanceShown -> { topUpPad.clear(); topUpCard = s.shortId; state = PosState.TopUpEntering }
+            e is PosEvent.TopUpPressed && s is PosState.BalanceShown -> { holder = s.holder; topUpPad.clear(); topUpCard = s.shortId; state = PosState.TopUpEntering }
             e is PosEvent.ChargeCardPressed && s is PosState.BalanceShown -> state = PosState.Entering
             e is PosEvent.WaitingFetched && s is PosState.BalanceShown && e.readId == s.readId ->
                 state = s.copy(waiting = e.topUps?.firstOrNull())
@@ -378,6 +471,7 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
      * and a holder who just paid may want the figure); otherwise the screen asks for it.
      */
     private fun balance(): List<PosEffect> {
+        holder = null
         if (!cardPresent) { state = PosState.BalanceWaiting; return emptyList() }
         val id = ++nextId
         state = PosState.BalanceReading(id)
@@ -441,6 +535,7 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
     }
 
     fun dispatch(e: PosEvent): List<PosEffect> {
+        holderPIN(e, state)?.let { return it }
         val s = state
         when (e) {
             PosEvent.CardPresent -> {
@@ -490,7 +585,7 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
             e is PosEvent.BalanceDone && s is PosState.BalanceReading && e.readId == s.readId -> {
                 state = when (val r = e.result) {
                     is BalanceResult.Read -> r.balance.let {
-                        PosState.BalanceShown(s.readId, it.liveMsat, it.shortId, strandedMsat = it.strandedMsat, strandedUntilMs = it.strandedUntilMs)
+                        PosState.BalanceShown(s.readId, it.liveMsat, it.shortId, strandedMsat = it.strandedMsat, strandedUntilMs = it.strandedUntilMs, holder = it.holderPIN)
                     }
                     is BalanceResult.Refused -> PosState.BalanceFailed(balanceProblem(r), r.detail)
                     is BalanceResult.Failed -> PosState.BalanceFailed(balanceProblem(r), (r.error as? TillError.BadResponse)?.detail ?: "")
@@ -498,9 +593,9 @@ class PosFlow(private val newRef: () -> String = { UUID.randomUUID().toString() 
                 // The balance shows at once; a paid top-up waiting for this card is offered when
                 // the till answers.
                 val id = (e.result as? BalanceResult.Read)?.balance?.shortId
-                if (id != null) return listOf(PosEffect.FetchWaiting(s.readId, id))
+                if (id != null && (state as? PosState.BalanceShown)?.holder?.first != true) return listOf(PosEffect.FetchWaiting(s.readId, id))
             }
-            e is PosEvent.BalanceExpired && s is PosState.BalanceShown && e.readId == s.readId -> state = PosState.Entering
+            e is PosEvent.BalanceExpired && s is PosState.BalanceShown && e.readId == s.readId && !s.needsFirstPIN -> state = PosState.Entering
             e is PosEvent.DonePressed && (s is PosState.BalanceShown || s is PosState.BalanceFailed) -> state = PosState.Entering
             e is PosEvent.BackPressed && s is PosState.BalanceFailed -> state = PosState.Entering
             e is PosEvent.RetryPressed && s is PosState.BalanceFailed -> return balance()

@@ -39,6 +39,8 @@ class PosUi(
     private val cardBalanceOnHold: TextView = v(R.id.card_balance_on_hold)
     private val loadWaiting: Button = v(R.id.btn_load_waiting)
     private val cardBalancePanel: View = v(R.id.card_balance_panel)
+    private val balanceFundingAction: Button = v(R.id.btn_top_up_card)
+    private val fundingMarginStart = (balanceFundingAction.layoutParams as ViewGroup.MarginLayoutParams).marginStart
     private val cardBalanceCountdown: TextView = v(R.id.card_balance_countdown)
     private val amountText: TextView = v(R.id.amount_text)
     private val charge: Button = v(R.id.btn_charge)
@@ -116,6 +118,7 @@ class PosUi(
         loadWaiting.setOnClickListener { onEvent(PosEvent.LoadWaitingPressed) }
         v<View>(R.id.btn_show_invoice).setOnClickListener { onEvent(PosEvent.ShowInvoicePressed) }
         v<View>(R.id.btn_invoice_cancel).setOnClickListener { onEvent(PosEvent.CancelPressed) }
+        v<View>(R.id.btn_change_holder_pin).setOnClickListener { onEvent(PosEvent.ChangePINPressed) }
         v<View>(R.id.btn_card_balance_done).setOnClickListener { onEvent(PosEvent.DonePressed) }
         statusAlert.setOnClickListener { showRelay() }
     }
@@ -142,8 +145,8 @@ class PosUi(
         statusAlert.contentDescription = problem?.let { "$it. Open connection details" }
         relayTill.text = when {
             !tillOk -> "Till service: not answering"
-            !relayOk -> "Till service: up · card relay: not reachable from the till"
-            else -> "Till service: up · card relay: linked"
+            !relayOk -> "Till service: up · pair this phone to use its card reader"
+            else -> "Till service: up · this phone is paired"
         }
     }
 
@@ -232,6 +235,16 @@ class PosUi(
         when (state) {
             PosState.BalanceWaiting, is PosState.BalanceReading -> tapAmount.text = act.getString(R.string.card_balance_label)
             is PosState.BalanceShown -> {
+                v<View>(R.id.btn_change_holder_pin).visibility = if (state.holder?.first == false) View.VISIBLE else View.GONE
+                v<View>(R.id.btn_charge_card).visibility = if (state.needsFirstPIN) View.GONE else View.VISIBLE
+                balanceFundingAction.setText(if (state.needsFirstPIN) R.string.choose_card_pin else R.string.top_up_card)
+                val params = balanceFundingAction.layoutParams as ViewGroup.MarginLayoutParams
+                val margin = if (state.needsFirstPIN) 0 else fundingMarginStart
+                if (params.marginStart != margin) {
+                    params.marginStart = margin
+                    balanceFundingAction.layoutParams = params
+                }
+                if (state.needsFirstPIN) cardBalanceCountdown.setText(R.string.choose_card_pin_detail)
                 val copy = balanceShownCopy(state)
                 cardBalanceAmount.text = copy.amount
                 // Under the payable balance, what the till holds back; no line at all when nothing is.
@@ -251,7 +264,26 @@ class PosUi(
                 }
             }
             is PosState.BalanceFailed -> renderBalanceError(state)
+            is PosState.HolderEntry -> {
+                pinAmount.text = "Card PIN"
+                v<TextView>(R.id.holder_pin_title).text = state.step.title
+                v<TextView>(R.id.btn_pin_confirm).text = if (state.step == HolderPINStep.CONFIRM) "Tap to save PIN" else "Continue"
+                pinNotice.text = if (state.mismatch) "The entries differed. Start again." else ""
+                pinNotice.visibility = if (state.mismatch) View.VISIBLE else View.GONE
+            }
+            PosState.HolderWaiting, is PosState.HolderWriting -> tapAmount.text = "Save your PIN"
+            is PosState.HolderFinished -> {
+                errTitle.text = "Card PIN"
+                errDetail.text = state.message
+                abandon.visibility = View.GONE
+                checkSales.visibility = View.GONE
+                retry.visibility = View.GONE
+                errBack.visibility = View.VISIBLE
+                (errBack as TextView).text = act.getString(R.string.done)
+            }
             is PosState.EnteringPin -> {
+                v<TextView>(R.id.holder_pin_title).setText(R.string.pin_title)
+                v<TextView>(R.id.btn_pin_confirm).setText(R.string.pin_confirm)
                 pinAmount.text = "Pay ${formatSats(state.priceMsat)} sats"
                 pinNotice.visibility = if (state.wrongPin) View.VISIBLE else View.GONE
                 pinNotice.text = if (state.wrongPin) wrongPinCopy(state.wrongTries) else ""
@@ -283,6 +315,8 @@ class PosUi(
 
     private fun renderTapStatus() {
         tapStatus.text = when (val s = last) {
+            PosState.HolderWaiting -> "Lift the card, then hold it against the phone"
+            is PosState.HolderWriting -> "Saving your PIN… keep the same card still"
             is PosState.WaitingForCard -> if (s.mustRemoveFirst) "Remove the card, then hold it again" else "Hold card to phone"
             is PosState.Signing -> holdingCopy(holdingS)
             PosState.BalanceWaiting -> act.getString(R.string.hold_card)
@@ -412,7 +446,9 @@ class PosUi(
                 is PosState.TopUpWaitingForCard, is PosState.TopUpLoading -> R.id.screen_tap
                 is PosState.TopUpLoaded -> R.id.screen_receipt
                 is PosState.TopUpFailed -> R.id.screen_error
-                is PosState.EnteringPin -> R.id.screen_pin
+                is PosState.HolderEntry, is PosState.EnteringPin -> R.id.screen_pin
+                PosState.HolderWaiting, is PosState.HolderWriting -> R.id.screen_tap
+                is PosState.HolderFinished -> R.id.screen_error
                 is PosState.WaitingForCard, is PosState.Signing, PosState.BalanceWaiting, is PosState.BalanceReading -> R.id.screen_tap
                 is PosState.BalanceShown -> R.id.screen_card_balance
                 is PosState.BalanceFailed -> R.id.screen_error
@@ -448,7 +484,7 @@ class PosUi(
         val pad = (16 * act.resources.displayMetrics.density).toInt()
         val input = EditText(act).apply { setText(current); inputType = InputType.TYPE_TEXT_VARIATION_URI; setSingleLine() }
         val state = TextView(act).apply {
-            text = if (paired != null) "Paired with $paired: the card goes to the till over the network." else "Not paired: the till reaches the card over USB (adb)."
+            text = if (paired != null) "Paired with $paired: the card goes to the till over the network." else "Pair with your till to use this card reader."
             setPadding(0, pad / 2, 0, pad / 2)
         }
         val pasted = EditText(act).apply { hint = "or paste fedimintcard-till:…"; setSingleLine(); inputType = InputType.TYPE_TEXT_VARIATION_URI }
@@ -461,7 +497,7 @@ class PosUi(
             }
         }
         val unpair = Button(act).apply {
-            text = "Unpair (use USB)"
+            text = "Unpair"
             visibility = if (paired != null) View.VISIBLE else View.GONE
             setOnClickListener { onUnpair(); dialog?.dismiss() }
         }
@@ -472,7 +508,8 @@ class PosUi(
         val body = android.widget.LinearLayout(act).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(pad, pad / 2, pad, 0)
-            addView(input); addView(state); addView(scan); addView(pasted); addView(usePasted); addView(unpair)
+            if (paired == null) addView(input)
+            addView(state); addView(scan); addView(pasted); addView(usePasted); addView(unpair)
             addView(offlineText)
             for (r in offline.refused) addView(refusedRow(r, onDismiss))
         }
@@ -480,7 +517,7 @@ class PosUi(
             .setTitle("Till")
             .setView(android.widget.ScrollView(act).apply { addView(body) })
             .setPositiveButton("Save", null)
-            .setNeutralButton("Card relay", { _, _ -> onRelay() })
+            .setNeutralButton("Card reader", { _, _ -> onRelay() })
             .setNegativeButton("Cancel", null)
             .create().also { d ->
                 dialog = d
@@ -629,7 +666,7 @@ fun errorCopy(kind: ErrorKind, detail: String, suggestedMsat: Long? = null, unre
         ("This card can't take change while offline. " +
             (suggestedMsat?.let { "Try ${formatSats(it)} sats" } ?: "Try another amount"))
     ErrorKind.DECLINED -> "Card declined" to detail
-    ErrorKind.RELAY_UNREACHABLE -> "Phone relay unreachable" to "Check adb forward tcp:9876 tcp:9876"
+    ErrorKind.RELAY_UNREACHABLE -> "Card reader unavailable" to "Check the till pairing and tap the card again."
     ErrorKind.BUSY -> "Till is busy" to "Try again in a moment"
     ErrorKind.RECOVERING -> "Till is recovering" to "Try again in a few seconds"
     ErrorKind.CARD_ERROR -> "Card error" to detail
@@ -654,6 +691,7 @@ fun errorCopy(kind: ErrorKind, detail: String, suggestedMsat: Long? = null, unre
     ErrorKind.PIN_WAIT -> holdCardCopy(waitS) to "Tap again to finish the wait"
     ErrorKind.SIGN_CHECK_FAILED -> "Nothing was spent" to "The card did not sign. Tap again."
     ErrorKind.OLD_CARD -> "Old card" to "This card needs a reset and a new set-up."
+    ErrorKind.HOLDER_PIN_REQUIRED -> "Choose a card PIN first" to "Check the balance, then tap Choose card PIN."
     ErrorKind.PIN_REQUIRED -> "Something went wrong" to "The app sent the charge without the holder's PIN. This is an app bug; the card was not touched."
     ErrorKind.CONFLICT -> "Something went wrong" to detail
     ErrorKind.CARD_CHANGED -> "Card changed" to "The card was used elsewhere. Hold it to the phone and try again."

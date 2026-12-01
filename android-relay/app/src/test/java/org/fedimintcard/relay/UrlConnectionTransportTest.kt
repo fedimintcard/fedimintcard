@@ -27,6 +27,10 @@ class UrlConnectionTransportTest {
     private fun handle(s: java.net.Socket) = s.use {
         val inp = it.getInputStream()
         val req = parseRequest(inp)
+        if (req.path == "/redirect") {
+            it.getOutputStream().write("HTTP/1.1 307 Temporary Redirect\r\nLocation: $base/echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            return@use
+        }
         val (code, body) = when (req.path) {
             "/echo" -> 200 to String(req.body)
             "/e409" -> 409 to """{"ok":false,"error":"x409"}"""
@@ -48,6 +52,11 @@ class UrlConnectionTransportTest {
             val r = UrlConnectionTransport().send("GET", "$base/e$code", null, 1000, 2000)
             assertEquals(code, r.status); assertTrue(r.body.contains("x$code"))
         }
+    }
+    @Test fun refusesRedirectionOfPairedRequests() {
+        val r = UrlConnectionTransport().send("GET", "$base/redirect", null, 1000, 2000,
+            mapOf("Authorization" to "Bearer fixture"))
+        assertEquals(307, r.status)
     }
     @Test fun readTimeout() {
         assertThrows(SocketTimeoutException::class.java) { UrlConnectionTransport().send("GET", "$base/slow", null, 1000, 300) }

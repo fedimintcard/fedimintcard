@@ -4,6 +4,62 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PosFlowTest {
+    private fun showHolder(f: PosFlow, first: Boolean) {
+        f.dispatch(PosEvent.CardBalanceOpened)
+        val id = (f.dispatch(PosEvent.CardPresent).single() as PosEffect.StartBalanceRead).readId
+        val b = HolderPINBinding("01234567", first, "https://till.test", null)
+        f.dispatch(PosEvent.BalanceDone(id, BalanceResult.Read(CardBalance(0, emptyList(), emptyList(), b.shortId, holderPIN = b))))
+        f.dispatch(PosEvent.CardLost)
+    }
+
+    @Test fun balanceWaitsForFirstPINButActivatedCardsStillTimeOut() {
+        for (isNew in listOf(true, false)) {
+            val f = flow()
+            showHolder(f, isNew)
+            val balance = f.state as PosState.BalanceShown
+            assertEquals(isNew, balance.needsFirstPIN)
+            f.dispatch(PosEvent.BalanceExpired(balance.readId))
+            if (isNew) {
+                f.dispatch(PosEvent.TopUpPressed)
+                assertEquals(PosState.HolderEntry(HolderPINStep.NEW), f.state)
+            } else {
+                assertEquals(PosState.Entering, f.state)
+            }
+        }
+    }
+
+    @Test fun firstHolderPINRequiresMatchingConfirmationAndPositiveReply() {
+        val f = flow()
+        showHolder(f, true)
+        f.dispatch(PosEvent.TopUpPressed)
+        f.typePin("0123"); f.dispatch(PosEvent.PinConfirmed)
+        f.typePin("0124"); assertTrue(f.dispatch(PosEvent.PinConfirmed).isEmpty())
+        assertEquals(PosState.HolderEntry(HolderPINStep.NEW, true), f.state)
+        assertFalse(f.holdsPin)
+        f.typePin("0123"); f.dispatch(PosEvent.PinConfirmed)
+        f.typePin("0123"); f.dispatch(PosEvent.PinConfirmed)
+        assertEquals(PosState.HolderWaiting, f.state)
+        val write = f.dispatch(PosEvent.CardPresent).single() as PosEffect.SetHolderPIN
+        assertEquals("01234567", write.binding.shortId); assertNull(write.old); write.new.wipe()
+        f.dispatch(PosEvent.HolderResult(write.job + 1, HolderPINReply.Confirmed))
+        assertEquals(PosState.HolderWriting(write.job), f.state)
+        f.dispatch(PosEvent.HolderResult(write.job, HolderPINReply.Confirmed))
+        assertEquals(PosState.TopUpEntering, f.state)
+        assertEquals("01234567", f.topUpCard)
+    }
+
+    @Test fun changeRequiresOldPinAndWipesOnBackground() {
+        val f = flow()
+        showHolder(f, false)
+        f.dispatch(PosEvent.ChangePINPressed)
+        assertEquals(PosState.HolderEntry(HolderPINStep.OLD), f.state)
+        f.typePin("0123"); f.dispatch(PosEvent.PinConfirmed)
+        f.typePin("1234"); f.dispatch(PosEvent.PinConfirmed)
+        assertTrue(f.holdsPin)
+        f.dispatch(PosEvent.Backgrounded); assertFalse(f.holdsPin)
+        assertEquals(PosState.Entering, f.state)
+    }
+
     private var n = 0
     private fun flow(sats: Int = 5): PosFlow = PosFlow { "ref${++n}" }.also { f -> sats.toString().forEach { f.pad.press(it - '0') } }
     private val receipt = ChargeReceipt(1, "t", 5000, 5000, 0, 0, emptyList(), emptyList(), false, emptyList(), 1)

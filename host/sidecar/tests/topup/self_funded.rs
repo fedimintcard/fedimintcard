@@ -187,9 +187,10 @@ async fn first_topup(mint: MintVersion, restart: bool, overlapping: bool) -> Res
     let keys = (0..8).map(|idx| card.gen_key(idx)).collect::<Result<Vec<_>>>()?;
     fedimint_card_host_card::softkit::ready_for_pin(&mut card)?;
     fedimint_card_host_card::softkit::open_test_session(&mut card)?;
+    let identity = fedimint_card_host_card::softkit::test_trust(&mut card)?.identity();
     let short_id = short_id_of(&keys[0]);
     let card = Arc::new(Mutex::new(card));
-    let mut registry = FakeRegistry::new(fed.id().to_string(), keys.iter().map(ToString::to_string).collect(), 7);
+    let mut registry = FakeRegistry::new(identity, fed.id().to_string(), keys.iter().map(ToString::to_string).collect(), 7);
     registry.mint_version = mint;
     let registry = Arc::new(registry);
     let registry_url = serve_registry(registry.clone()).await;

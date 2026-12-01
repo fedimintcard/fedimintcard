@@ -36,7 +36,10 @@ import {
   ServiceUnavailable,
   toHex,
 } from './http';
+import {cardFederation} from './mint';
+import {guardianNoteStates} from './settlement';
 import {keyUsed} from './loads';
+import {sha256} from '@noble/hashes/sha2.js';
 
 type Sql = SqlStorage;
 
@@ -106,9 +109,7 @@ async function buildCert(secret: string | undefined, slot0: string, attest: Uint
 /**
  * Stores a card's attestation key and answers its certificate. The same key
  * again answers the stored certificate (ECDSA signatures are randomized, so
- * re-signing would give different bytes); a different key replaces it only
- * while the card has no live or pending note, since notes already issued to a
- * till may rely on the old certificate.
+ * re-signing would give different bytes). A registered card keeps its original identity.
  */
 export async function recordAttestation(
   storage: DurableObjectStorage,
@@ -116,9 +117,11 @@ export async function recordAttestation(
   operatorId: number,
   shortId: string,
   r: Record<string, unknown>,
+  authorize: () => void,
 ): Promise<{cert: string}> {
   const sql = storage.sql;
   const attest = await parseAttestKey(r.attest_pub);
+  authorize();
   const attestHex = toHex(attest);
   const named = r.slot0 === undefined ? null : r.slot0;
   if (named !== null && (!isHex(named, 32) || named !== named.toLowerCase())) {
@@ -129,12 +132,13 @@ export async function recordAttestation(
     // The install tap asks before the app registers the card: certify the key the card
     // names, held until the card is stored with that slot 0 (`adoptPendingAttestation`).
     if (named === null) throw new NotFound(`no card ${shortId}`);
-    return await recordPendingAttestation(storage, secret, operatorId, shortId, named, attest, attestHex, Date.now());
-  }
-  if (cardOwner(sql, shortId) !== operatorId) {
-    throw new NotFound(`no card ${shortId}`);
+    return await recordPendingAttestation(storage, secret, operatorId, shortId, named, attest, attestHex, Date.now(), authorize);
   }
   const read = () => {
+    authorize();
+    if (cardOwner(sql, shortId) !== operatorId) throw new NotFound(`no card ${shortId}`);
+    const lifecycle = sql.exec('SELECT reset_at, replaced_by FROM cards WHERE short_id = ?', shortId).one();
+    if (lifecycle.reset_at !== null || lifecycle.replaced_by !== null) throw new Conflict('this card is closed');
     const slot0 = sql.exec('SELECT pubkey FROM card_slots WHERE short_id = ? AND slot = 0', shortId).toArray()[0];
     if (!slot0) throw new Conflict(`card ${shortId} has no slot 0 key on record`);
     if (named !== null && String(slot0.pubkey) !== named) {
@@ -146,12 +150,7 @@ export async function recordAttestation(
   const check = (cur: ReturnType<typeof read>): string | null => {
     if (cur.pub === attestHex && cur.cert) return cur.cert;
     if (cur.pub !== null && cur.pub !== attestHex) {
-      const held = sql
-        .exec("SELECT COUNT(*) AS n FROM notes WHERE short_id = ? AND status IN ('live', 'pending')", shortId)
-        .one();
-      if (Number(held.n) > 0) {
-        throw new Conflict(`card ${shortId} has another attestation key and holds live or pending notes`);
-      }
+      throw new Conflict('a registered card keeps its original certified identity');
     }
     return null;
   };
@@ -162,6 +161,7 @@ export async function recordAttestation(
   // Signing awaited: decide again on the rows as they are now.
   return storage.transactionSync(() => {
     const cur = read();
+    if (cur.slot0 !== first.slot0) throw new Conflict('the registered slot key changed during signing');
     const again = check(cur);
     if (again) return {cert: again};
     sql.exec('UPDATE cards SET attest_pub = ?, attest_cert = ? WHERE short_id = ?', attestHex, cert, shortId);
@@ -181,17 +181,21 @@ async function recordPendingAttestation(
   attest: Uint8Array,
   attestHex: string,
   now: number,
+  authorize: () => void,
 ): Promise<{cert: string}> {
   const sql = storage.sql;
   if (slot0.slice(-8) !== shortId) {
     throw new BadRequest(`slot0 is not card ${shortId}'s key (a short id is its last 8 hex digits)`);
   }
   const held = () => {
+    authorize();
+    if (sql.exec('SELECT 1 FROM cards WHERE short_id = ?', shortId).toArray().length) throw new Conflict('this card was registered while certifying it; retry');
     sql.exec('DELETE FROM pending_attestations WHERE created_at < ?', now - PENDING_TTL_MS);
     const row = sql.exec('SELECT * FROM pending_attestations WHERE short_id = ?', shortId).toArray()[0];
     if (!row) return null;
     if (Number(row.operator_id) !== operatorId) throw new Conflict(`card ${shortId} is being set up by another operator`);
-    return row.slot0 === slot0 && row.attest_pub === attestHex ? String(row.attest_cert) : null;
+    if (row.slot0 !== slot0 || row.attest_pub !== attestHex) throw new Conflict('this card has a different pending identity');
+    return String(row.attest_cert);
   };
   const first = held();
   if (first) return {cert: first};
@@ -200,7 +204,7 @@ async function recordPendingAttestation(
     const again = held();
     if (again) return {cert: again};
     sql.exec(
-      `INSERT OR REPLACE INTO pending_attestations (short_id, operator_id, slot0, attest_pub, attest_cert, created_at)
+      `INSERT INTO pending_attestations (short_id, operator_id, slot0, attest_pub, attest_cert, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
       shortId, operatorId, slot0, attestHex, cert, now,
     );
@@ -210,16 +214,18 @@ async function recordPendingAttestation(
 
 /**
  * Inside `insertCard`'s transaction: a certificate the install tap asked for moves onto the new
- * card row when it was this operator's and its slot 0 is the card's. Any other pending row for
- * the short id is dropped: it certified a key the stored card does not have.
+ * card row only for the matching operator and key. Other live reservations block issuance.
  */
-export function adoptPendingAttestation(sql: SqlStorage, operatorId: number, shortId: string, slot0: string | undefined): void {
+export function adoptPendingAttestation(sql: SqlStorage, operatorId: number, shortId: string, slot0: string | undefined, now: number): void {
   const row = sql.exec('SELECT * FROM pending_attestations WHERE short_id = ?', shortId).toArray()[0];
   if (!row) return;
-  sql.exec('DELETE FROM pending_attestations WHERE short_id = ?', shortId);
-  if (Number(row.operator_id) === operatorId && slot0 !== undefined && row.slot0 === slot0) {
+  if (Number(row.created_at) >= now - PENDING_TTL_MS) {
+    if (Number(row.operator_id) !== operatorId || !slot0 || row.slot0 !== slot0) {
+      throw new Conflict('this card already has a different pending identity');
+    }
     sql.exec('UPDATE cards SET attest_pub = ?, attest_cert = ? WHERE short_id = ?', row.attest_pub, row.attest_cert, shortId);
   }
+  sql.exec('DELETE FROM pending_attestations WHERE short_id = ?', shortId);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -232,9 +238,52 @@ export interface Conflicts {
   readonly txid: string | null;
 }
 
+type RefusedRelease = {original: number; txid: string; slots: number[]; receipt: string; keys: string | null};
+
+function fingerprint(value: unknown): string {
+  return toHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
+}
+
+/** Bind signing to the card and change keys registered when the refusal became final. */
+function releaseKeyFingerprint(sql: Sql, shortId: string, slots: number[]): string | null {
+  const keys = slotKeys(sql, shortId);
+  const expected = [0, ...slots].map(slot => keys.get(slot));
+  return expected.every(key => typeof key === 'string') ? fingerprint(expected) : null;
+}
+
+// An old identity is eligible only if the backup recorded it as active. Its
+// token is disabled. An explicit revocation also cancels this recovery authority.
+function replacementOwner(sql: Sql, original: number, replacement: number): number | null {
+  const row = sql.exec(
+    `SELECT old.operator_id FROM tills old JOIN tills fresh ON fresh.operator_id=old.operator_id
+     WHERE old.till_id=? AND old.revoked_at IS NOT NULL AND old.token_hash='disabled:restored:' || old.till_id
+       AND fresh.till_id=? AND fresh.revoked_at IS NULL`, original, replacement,
+  ).toArray()[0];
+  return row ? Number(row.operator_id) : null;
+}
+
+/** An operator may assign one saved receipt to its replacement till after restoring the registry. */
+export function approveReportRecovery(storage: DurableObjectStorage, operatorId: number, body: Record<string, unknown> | null): void {
+  if (!body || !isHex(body.short_id, 4) || !isHex(body.txid, 32) ||
+      !isPositiveInt(body.original_till) || !isPositiveInt(body.replacement_till)) {
+    throw new BadRequest('expected short_id, txid, original_till and replacement_till');
+  }
+  const {short_id, txid, original_till, replacement_till} = body;
+  storage.transactionSync(() => {
+    const sql = storage.sql;
+    if (replacementOwner(sql, original_till, replacement_till) !== operatorId) throw new NotFound('no recoverable report');
+    const update = sql.exec(
+      `UPDATE offline_reports SET detail=json_set(detail,'$.resume_till',?,'$.resume_approved_at',?)
+       WHERE short_id=? AND txid=? AND till_id=? AND json_type(detail,'$.receipt')='text'`,
+      replacement_till, Date.now(), short_id, txid, original_till,
+    );
+    if (update.rowsWritten !== 1) throw new NotFound('no recoverable report');
+  });
+}
+
 export type OfflineResult =
   | {recorded: true; version: number; replayed: boolean}
-  | {recorded: false; conflicts: Conflicts[]; release: {txid: string; slots: number[]} | null};
+  | {recorded: false; conflicts: Conflicts[]; release: RefusedRelease | null};
 
 /**
  * An offline charge reported after the fact. Unlike `recordIntent` it takes no
@@ -244,8 +293,8 @@ export type OfflineResult =
  * offline); only a change nonce that already carried a note is refused, because
  * it would overwrite a note row.
  *
- * Idempotency, by txid: a charge already in `card_txs` answers the current
- * version; a double spend already reported answers its stored conflicts.
+ * Retries must match the original reporting till and signed contents. A refused
+ * payment keeps its original signing context until its change releases are durable.
  *
  * A transaction the registry released a stranded slot for (§ 7) is refused as
  * a double spend whose conflicts name every input `released`, whatever the
@@ -276,24 +325,49 @@ export function recordOfflineCharge(
   if (!isPositiveInt(r.signed_at)) {
     throw new BadRequest('signed_at must be the card’s signing time, a positive integer in ms');
   }
+  const changeSlots = intent.body.change.map(c => c.slot).sort((a, b) => a - b);
   return storage.transactionSync((): OfflineResult => {
-    const prior = sql.exec('SELECT short_id FROM card_txs WHERE txid = ?', intent.txid).toArray()[0];
+    const prior = sql.exec('SELECT short_id, till_id, client_ref, body, signed_hex FROM card_txs WHERE txid = ?', intent.txid).toArray()[0];
+    const reports = sql.exec('SELECT till_id, result, detail FROM offline_reports WHERE txid = ? AND short_id = ? LIMIT 2', intent.txid, shortId).toArray();
+    if (reports.length > 1) throw new ServiceUnavailable('multiple historical reports need reconciliation');
+    const reported = reports[0];
+    const saved = reported && JSON.parse(String(reported.detail));
+    const original = reported ? Number(reported.till_id) : tillId;
+    const receipt = fingerprint([shortId, original, intent.txid, intent.client_ref, intent.body, signed, r.signed_at]);
+    const allowed = original === tillId || (saved?.resume_till === tillId && replacementOwner(sql, original, tillId) !== null);
+    if (!allowed || (saved?.receipt && saved.receipt !== receipt)) {
+      throw new ServiceUnavailable('this report differs from the original offline payment');
+    }
     if (prior) {
-      if (prior.short_id !== shortId) throw new Conflict(`transaction ${intent.txid} belongs to another card`);
+      // Older accepted reports kept the signed bytes and parsed intent separately.
+      if (prior.short_id !== shortId || prior.till_id !== original || reported?.result !== 'recorded' ||
+          prior.client_ref !== intent.client_ref || prior.body !== JSON.stringify(intent.body) ||
+          prior.signed_hex !== signed || saved?.signed_at !== r.signed_at) {
+        throw new ServiceUnavailable('this report differs from the original offline payment');
+      }
       return {recorded: true, version: versionOf(sql, shortId), replayed: true};
     }
-    const reported = sql
-      .exec("SELECT detail FROM offline_reports WHERE txid = ? AND short_id = ? AND result = 'double_spend' LIMIT 1", intent.txid, shortId)
-      .toArray()[0];
     if (reported) {
-      const stored = (JSON.parse(String(reported.detail)) as {conflicts: Conflicts[]}).conflicts;
-      return {recorded: false, conflicts: stored, release: null};
+      if (reported.result !== 'double_spend' || !saved?.receipt) {
+        throw new ServiceUnavailable('this historical offline report needs reconciliation');
+      }
+      const release = saved.release_required && !saved.releases_complete
+        ? {original, txid: intent.txid, slots: changeSlots, receipt, keys: saved.release_keys} : null;
+      return {recorded: false, conflicts: saved.conflicts, release};
     }
-    const report = (result: 'recorded' | 'double_spend', detail: unknown) =>
+    const report = (result: 'recorded' | 'double_spend', detail: Record<string, unknown>) =>
       sql.exec(
         'INSERT INTO offline_reports (txid, short_id, till_id, result, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        intent.txid, shortId, tillId, result, JSON.stringify(detail), now,
+        intent.txid, shortId, tillId, result,
+        JSON.stringify({client_ref: intent.client_ref, signed_at: r.signed_at, inputs: intent.body.inputs, receipt, ...detail}), now,
       );
+    const refuse = (conflicts: Conflicts[], needsRelease: boolean): OfflineResult => {
+      const needsKeys = needsRelease && changeSlots.length > 0;
+      const keys = needsKeys ? releaseKeyFingerprint(sql, shortId, changeSlots) : null;
+      // No original key evidence means a later retry must never sign for newly enrolled keys.
+      report('double_spend', {conflicts, release_required: needsKeys, release_keys: keys});
+      return {recorded: false, conflicts, release: needsKeys ? {original, txid: intent.txid, slots: changeSlots, receipt, keys} : null};
+    };
     // The money gate (§ 7): a release is the registry's word that this transaction will never be
     // accepted, and the card may already pay with the released note again. Here a release can only
     // be a stranding's (a charge on record or a refused report answered above, and neither row is
@@ -302,9 +376,7 @@ export function recordOfflineCharge(
     // to their own release.
     if (hasRelease(sql, shortId, intent.txid)) {
       const refused: Conflicts[] = intent.body.inputs.map(nonce => ({nonce, status: 'released', txid: intent.txid}));
-      report('double_spend', {client_ref: intent.client_ref, signed_at: r.signed_at, inputs: intent.body.inputs, conflicts: refused});
-      // Its slots are released already: nothing new to sign.
-      return {recorded: false, conflicts: refused, release: null};
+      return refuse(refused, false);
     }
     const conflicts: Conflicts[] = [];
     for (const nonce of intent.body.inputs) {
@@ -317,11 +389,7 @@ export function recordOfflineCharge(
       }
     }
     if (conflicts.length > 0) {
-      report('double_spend', {client_ref: intent.client_ref, signed_at: r.signed_at, inputs: intent.body.inputs, conflicts});
-      // The card's change slots wait for change that will never come; its inputs were spent
-      // elsewhere and stay spent (docs/OFFLINE-PROTOCOL.md § 6).
-      const slots = intent.body.change.map(c => c.slot).sort((a, b) => a - b);
-      return {recorded: false, conflicts, release: slots.length > 0 ? {txid: intent.txid, slots} : null};
+      return refuse(conflicts, true);
     }
     // A change nonce that already carries a note: a slot whose note waits for its registry signature
     // stays keyed on the card, so a till that cannot see that note may plan change into it. The sale
@@ -335,10 +403,8 @@ export function recordOfflineCharge(
       if (note) used.push({nonce: c.nonce, status: 'change_used', txid: note.txid === null ? null : String(note.txid)});
     }
     if (used.length > 0) {
-      report('double_spend', {client_ref: intent.client_ref, signed_at: r.signed_at, inputs: intent.body.inputs, conflicts: used});
-      const slots = intent.body.change.map(c => c.slot).sort((a, b) => a - b);
-      console.warn(`ALERT change_used card=${shortId} till=${tillId} txid=${intent.txid} slots=${slots.join(',')}`);
-      return {recorded: false, conflicts: used, release: {txid: intent.txid, slots}};
+      console.warn(`ALERT change_used card=${shortId} till=${tillId} txid=${intent.txid} slots=${changeSlots.join(',')}`);
+      return refuse(used, true);
     }
     sql.exec(
       `INSERT INTO card_txs (txid, short_id, till_id, client_ref, body, status, outcome, created_at, resolved_at, signed_hex)
@@ -355,7 +421,7 @@ export function recordOfflineCharge(
         shortId, c.nonce, c.slot, c.amount_msat, c.blinding_key, intent.txid, c.out_idx,
       );
     }
-    report('recorded', {client_ref: intent.client_ref, signed_at: r.signed_at, inputs: intent.body.inputs});
+    report('recorded', {});
     return {recorded: true, version: bump(sql, shortId), replayed: false};
   });
 }
@@ -429,6 +495,8 @@ export async function recordReleases(
   slots: readonly number[],
   still: (sql: SqlStorage) => boolean,
   now: number,
+  onRecorded?: (sql: SqlStorage) => void,
+  authorize?: () => void,
 ): Promise<number> {
   if (slots.length === 0) return 0;
   const sql = storage.sql;
@@ -437,8 +505,11 @@ export async function recordReleases(
       console.warn(`releases: CERT_SIGNING_KEY is not set; none signed for ${txid} on card ${shortId} (slots ${slots.join(', ')})`);
       return 0;
     }
-    const slot0Of = () => sql.exec('SELECT pubkey FROM card_slots WHERE short_id = ? AND slot = 0', shortId).toArray()[0]?.pubkey;
-    const slot0 = slot0Of();
+    authorize?.();
+    const owner = activeOwner(sql, shortId);
+    if (owner === null) return 0;
+    const keys = slotKeys(sql, shortId);
+    const slot0 = keys.get(0);
     if (typeof slot0 !== 'string') {
       console.warn(`releases: card ${shortId} has no slot 0 key on record; none signed for ${txid}`);
       return 0;
@@ -452,19 +523,57 @@ export async function recordReleases(
       signed.push({slot, sig: toHex(rawToDer(raw))});
     }
     return storage.transactionSync(() => {
-      if (!still(sql) || slot0Of() !== slot0) return 0;
+      authorize?.();
+      if (activeOwner(sql, shortId) !== owner || !still(sql)) return 0;
+      const current = slotKeys(sql, shortId);
+      if (current.get(0) !== slot0 || slots.some(slot => current.get(slot) !== keys.get(slot))) return 0;
       for (const {slot, sig} of signed) {
         sql.exec(
           'INSERT OR IGNORE INTO releases (short_id, slot, txid, sig, created_at) VALUES (?, ?, ?, ?, ?)',
           shortId, slot, txid, sig, now,
         );
       }
+      onRecorded?.(sql);
       return signed.length;
     });
   } catch (e) {
     console.warn(`releases: none recorded for ${txid} on card ${shortId}: ${e instanceof Error ? e.message : String(e)}`);
     return 0;
   }
+}
+
+/** A till may retire its local charge only after the required releases are durable. */
+export async function recordRejectedReleases(
+  storage: DurableObjectStorage,
+  secret: string | undefined,
+  shortId: string,
+  txid: string,
+  slots: readonly number[],
+  now: number,
+  authorize?: () => void,
+): Promise<void> {
+  const sql = storage.sql;
+  const complete = (s: Sql) => {
+    s.exec(
+      "UPDATE card_txs SET outcome = json_set(outcome, '$.releases_complete', json('true')) WHERE short_id = ? AND txid = ? AND status = 'rejected'",
+      shortId, txid,
+    );
+  };
+  const missing = slots.filter(slot => !slotReleased(sql, shortId, slot, txid));
+  if (missing.length === 0) {
+    storage.transactionSync(() => complete(sql));
+    return;
+  }
+  // A renewed slot's old releases are intentionally removed. Do not put them back if
+  // its key changes while the signatures are being made.
+  const keys = slotKeys(sql, shortId);
+  const stillRejected = chargeRejected(txid);
+  const still = (s: Sql) => {
+    const current = slotKeys(s, shortId);
+    return stillRejected(s) && slots.every(slot => keys.has(slot) && current.get(slot) === keys.get(slot));
+  };
+  const recorded = await recordReleases(storage, secret, shortId, txid, missing, still, now, complete, authorize);
+  if (recorded !== missing.length) throw new ServiceUnavailable('card slot releases are pending; retry this charge outcome');
 }
 
 /* ------------------------------------------------------------------------- */
@@ -525,6 +634,7 @@ export async function signNotes(
   secret: string | undefined,
   shortId: string,
   notes: readonly CheckedNote[],
+  authorize?: () => void,
 ): Promise<number> {
   if (notes.length === 0) return 0;
   const sql = storage.sql;
@@ -533,6 +643,9 @@ export async function signNotes(
       console.warn(`notes: CERT_SIGNING_KEY is not set; ${notes.length} note(s) on card ${shortId} left unsigned`);
       return 0;
     }
+    authorize?.();
+    const owner = activeOwner(sql, shortId);
+    if (owner === null) return 0;
     // Only a note under its slot's current key, the key the card checks SET_NOTE against.
     const keys = slotKeys(sql, shortId);
     const keyed = notes.filter(n => keys.get(n.slot) !== undefined && n.nonce === '02' + keys.get(n.slot));
@@ -546,6 +659,8 @@ export async function signNotes(
       signed.push({note, sig: await sign(note)});
     }
     return storage.transactionSync(() => {
+      authorize?.();
+      if (activeOwner(sql, shortId) !== owner) return 0;
       let written = 0;
       for (const {note, sig} of signed) {
         const done = sql.exec(
@@ -574,6 +689,14 @@ function slotKeys(sql: Sql, shortId: string): Map<number, string> {
   );
 }
 
+function activeOwner(sql: Sql, shortId: string): number | null {
+  const row = sql.exec(
+    `SELECT b.operator_id FROM cards c JOIN batches b ON b.batch_id = c.batch_id
+     WHERE c.short_id = ? AND c.reset_at IS NULL AND c.replaced_by IS NULL`, shortId,
+  ).toArray()[0];
+  return row ? Number(row.operator_id) : null;
+}
+
 /** The signed live notes of `txid` on a card, as an outcome answers them. */
 export function noteSigs(sql: Sql, shortId: string, txid: string): {slot: number; nonce: string; reg_sig: string}[] {
   return sql
@@ -589,13 +712,29 @@ export function noteSigs(sql: Sql, shortId: string, txid: string): {slot: number
 
 /** Still true when the releases for a rejected charge are written. */
 export const chargeRejected = (txid: string) => (sql: SqlStorage) =>
-  sql.exec("SELECT 1 FROM card_txs WHERE txid = ? AND status = 'rejected'", txid).toArray().length > 0;
+  sql.exec("SELECT 1 FROM card_txs WHERE txid = ? AND status = 'rejected' AND signed_hex IS NULL", txid).toArray().length > 0;
 
-/** Still true when the releases for an offline report refused as a double spend are written. */
-export const reportRefused = (txid: string, shortId: string) => (sql: SqlStorage) =>
-  sql
-    .exec("SELECT 1 FROM offline_reports WHERE txid = ? AND short_id = ? AND result = 'double_spend'", txid, shortId)
-    .toArray().length > 0;
+export async function finishRefusedRelease(
+  storage: DurableObjectStorage, secret: string | undefined, shortId: string, tillId: number,
+  plan: RefusedRelease, now: number, authorize: () => void,
+): Promise<void> {
+  const {original, txid, slots, receipt, keys} = plan;
+  if (keys === null) throw new ServiceUnavailable('original slot keys unavailable; change needs reconciliation');
+  const where = `short_id=? AND txid=? AND till_id=? AND result='double_spend'
+    AND json_extract(detail,'$.receipt')=? AND json_extract(detail,'$.release_keys')=?
+    AND (till_id=? OR json_extract(detail,'$.resume_till')=?)`;
+  const args = [shortId, txid, original, receipt, keys, tillId, tillId];
+  const completed = () => storage.sql.exec(`SELECT 1 FROM offline_reports WHERE ${where}
+    AND json_extract(detail,'$.releases_complete')=1`, ...args).toArray().length > 0;
+  const current = (sql: Sql) => sql.exec(`SELECT 1 FROM offline_reports WHERE ${where}
+    AND json_extract(detail,'$.releases_complete') IS NULL`, ...args).toArray().length > 0 &&
+    (original === tillId || replacementOwner(sql, original, tillId) !== null) && releaseKeyFingerprint(sql, shortId, slots) === keys;
+  const complete = (sql: Sql) => sql.exec(`UPDATE offline_reports SET detail=json_set(detail,'$.releases_complete',json('true'))
+    WHERE ${where}`, ...args);
+  await recordReleases(storage, secret, shortId, txid, slots, current, now, complete, authorize);
+  authorize();
+  if ((original !== tillId && replacementOwner(storage.sql, original, tillId) === null) || !completed()) throw new ServiceUnavailable('payment refusal saved; change release is waiting for reconciliation');
+}
 
 /* ------------------------------------------------------------------------- */
 /* Strandings (§ 7)                                                          */
@@ -663,11 +802,6 @@ function slotReleased(sql: Sql, shortId: string, slot: number, txid: string): bo
   return sql.exec('SELECT 1 FROM releases WHERE short_id = ? AND slot = ? AND txid = ?', shortId, slot, txid).toArray().length > 0;
 }
 
-/** A stranding row of the transaction for a SPENT slot, held or released. */
-function hasSpentRow(sql: Sql, shortId: string, txid: string): boolean {
-  return sql.exec("SELECT 1 FROM strandings WHERE short_id = ? AND txid = ? AND kind = 'spent'", shortId, txid).toArray().length > 0;
-}
-
 function liveNote(sql: Sql, shortId: string, nonce: string): boolean {
   return sql.exec("SELECT 1 FROM notes WHERE short_id = ? AND nonce = ? AND status = 'live'", shortId, nonce).toArray().length > 0;
 }
@@ -684,6 +818,21 @@ export const strandingOpen = (shortId: string, txid: string, slots: readonly num
   slots.every(
     slot => sql.exec('SELECT 1 FROM strandings WHERE short_id = ? AND slot = ? AND txid = ?', shortId, slot, txid).toArray().length > 0,
   );
+
+/** The complete held-slot evidence for one transaction (at most one row per card slot).
+ * The release decision can depend on a companion input or on its absence. Keep its
+ * kind, original hold, key and note state stable until the signatures are committed.
+ */
+export function strandingEvidence(sql: Sql, shortId: string, txid: string): string {
+  const rows = sql.exec(
+    `SELECT s.slot, s.kind, s.first_seen, k.pubkey, n.status, n.txid AS note_txid
+     FROM strandings s LEFT JOIN card_slots k ON k.short_id=s.short_id AND k.slot=s.slot
+     LEFT JOIN notes n ON n.short_id=s.short_id AND n.nonce='02' || k.pubkey
+     WHERE s.short_id=? AND s.txid=? ORDER BY s.slot`,
+    shortId, txid,
+  ).toArray();
+  return JSON.stringify([hasRelease(sql, shortId, txid), rows]);
+}
 
 /** What one report did, by slot, ascending. */
 export interface StrandedAnswer {
@@ -705,15 +854,9 @@ export interface StrandedAnswer {
  * seen its transaction (`txKnown`) or released the slot for it; when it has no key; when it is
  * held for another transaction; and, for a SPENT slot, without a live note under its current key,
  * or for a CHANGE slot, when its key ever carried a note (`keyUsed`). A repeat changes nothing.
- * `spent: true` on a spent slot (ENG-867 decision 5) marks its note spent under the transaction and
- * drops the row, at once: a spent note is spent for good.
- *
- * Then each open row past the grace (`STRANDED_GRACE_MS`) is released, per transaction, by
- * `recordReleases`: a spent slot only on its own `unspent: true` in this report; a change slot,
- * unless its transaction landed, when a spent slot of that transaction is `unspent: true` in this
- * report (one unspent input proves the transaction never landed), when the transaction has no
- * spent slot on record (ENG-867 decision 4: no slot signed it), or when it is released already
- * (the gate in `recordOfflineCharge` refuses it for good).
+ * A reporting till's spent/unspent flags trigger an independent guardian lookup for the
+ * registry's current note. Require agreement and recheck the original hold, ownership,
+ * federation, slot key and transaction after the lookup and while signing.
  *
  * No version bump: the notes the card can pay are unchanged until the till sends a release. With
  * no `CERT_SIGNING_KEY` the rows are recorded and nothing is signed.
@@ -725,10 +868,13 @@ export async function recordStranded(
   tillId: number,
   r: Record<string, unknown>,
   now: number,
+  authorize: () => void,
+  guardianConfig: string | undefined,
 ): Promise<StrandedAnswer> {
   const sql = storage.sql;
   const entries = parseStranded(r, slotCount(sql, shortId));
-  const decided = storage.transactionSync(() => {
+  const federation = cardFederation(sql, shortId);
+  const first = storage.transactionSync(() => {
     const keys = new Map(
       sql
         .exec('SELECT slot, pubkey FROM card_slots WHERE short_id = ?', shortId)
@@ -737,7 +883,7 @@ export async function recordStranded(
     );
     const open = openStrandings(sql, shortId);
     const held: StrandedSlot[] = [];
-    const spent: number[] = [];
+    const lookup = new Map<number, string>();
     const ignored: number[] = [];
     for (const e of entries) {
       const pubkey = keys.get(e.slot);
@@ -756,29 +902,61 @@ export async function recordStranded(
         'INSERT OR IGNORE INTO strandings (short_id, slot, txid, kind, first_seen, till_id) VALUES (?, ?, ?, ?, ?, ?)',
         shortId, e.slot, e.txid, e.kind, now, tillId,
       );
-      if (e.spent) {
+      held.push(e);
+      if (e.spent || (e.unspent && open.some(s => s.slot === e.slot && s.first_seen + STRANDED_GRACE_MS <= now))) {
+        lookup.set(e.slot, nonce!);
+      }
+    }
+    const evidence = new Map(held.map(e => [e.txid, strandingEvidence(sql, shortId, e.txid)]));
+    return {held, ignored, lookup, evidence};
+  });
+  const states = federation?.mint_version && first.lookup.size
+    ? await guardianNoteStates(storage, guardianConfig, federation.federation_id, federation.mint_version, [...first.lookup.values()])
+    : new Map<string, boolean>();
+  const currentCard = () => {
+    authorize();
+    if (activeOwner(sql, shortId) !== federation?.operator_id || JSON.stringify(cardFederation(sql, shortId)) !== JSON.stringify(federation)) {
+      throw new Conflict('card ownership or federation changed during settlement');
+    }
+  };
+  const decided = storage.transactionSync(() => {
+    currentCard();
+    const stable = new Set([...first.evidence].filter(([txid,evidence]) =>
+      !txKnown(sql, shortId, txid) && strandingEvidence(sql, shortId, txid) === evidence).map(([txid]) => txid));
+    const unspent: StrandedSlot[] = [];
+    const spent: number[] = [];
+    const disputed = new Set<string>();
+    for (const e of first.held) {
+      const nonce = first.lookup.get(e.slot);
+      if (!nonce || !stable.has(e.txid)) continue;
+      const value = states.get(nonce);
+      if (value === undefined) continue;
+      if (value !== e.spent) { disputed.add(e.txid); continue; }
+      if (value) {
         sql.exec("UPDATE notes SET status = 'spent', txid = ? WHERE short_id = ? AND nonce = ? AND status = 'live'", e.txid, shortId, nonce);
         sql.exec('DELETE FROM strandings WHERE short_id = ? AND slot = ? AND txid = ?', shortId, e.slot, e.txid);
         spent.push(e.slot);
-        continue;
-      }
-      held.push(e);
+      } else unspent.push(e);
     }
-    const unspent = held.filter(e => e.unspent);
     const release = new Map<string, number[]>();
     for (const s of openStrandings(sql, shortId)) {
-      if (s.first_seen + STRANDED_GRACE_MS > now || landed(sql, shortId, s.txid)) continue;
+      if (!stable.has(s.txid) || disputed.has(s.txid) || s.first_seen + STRANDED_GRACE_MS > now || landed(sql, shortId, s.txid)) continue;
       const releasable =
         s.kind === 'spent'
           ? unspent.some(e => e.slot === s.slot && e.txid === s.txid)
-          : unspent.some(e => e.txid === s.txid) || !hasSpentRow(sql, shortId, s.txid) || hasRelease(sql, shortId, s.txid);
+          : unspent.some(e => e.txid === s.txid) || hasRelease(sql, shortId, s.txid);
       if (releasable) release.set(s.txid, [...(release.get(s.txid) ?? []), s.slot]);
     }
-    return {held, spent, ignored, release};
+    const plans = Array.from(release, ([txid, slots]) => ({
+      txid, slots, evidence: strandingEvidence(sql, shortId, txid),
+    }));
+    return {held: first.held, spent, ignored: first.ignored, plans};
   });
   const released: number[] = [];
-  for (const [txid, slots] of decided.release) {
-    if ((await recordReleases(storage, secret, shortId, txid, slots, strandingOpen(shortId, txid, slots), now)) > 0) {
+  for (const {txid, slots, evidence} of decided.plans) {
+    const open = strandingOpen(shortId, txid, slots);
+    const still = (s: Sql) => open(s) && strandingEvidence(s, shortId, txid) === evidence;
+    if ((await recordReleases(storage, secret, shortId, txid, slots, still, now, undefined, currentCard)) > 0) {
       released.push(...slots);
     }
   }
@@ -801,7 +979,8 @@ export async function recordStranded(
 export function listOfflineReports(sql: Sql, operatorId: number, shortId: string | null) {
   return sql
     .exec(
-      `SELECT r.txid, r.short_id, r.till_id, r.result, r.detail, r.created_at
+      `SELECT r.txid, r.short_id, r.till_id, r.result,
+              json_remove(r.detail,'$.receipt','$.release_keys','$.release_required','$.releases_complete','$.resume_till','$.resume_approved_at') AS detail, r.created_at
        FROM offline_reports r
        JOIN cards c ON c.short_id = r.short_id
        JOIN batches b ON b.batch_id = c.batch_id

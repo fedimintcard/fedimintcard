@@ -25,6 +25,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import trust from './registryTrust.json';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import {LOAD_FILE_SHA256, LOAD_FILE_SIZE} from './cardkit';
@@ -148,7 +149,7 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   federation: DEFAULT_FEDERATION,
-  registryEndpoint: 'test',
+  registryEndpoint: trust.defaultEndpoint === 'production' ? 'production' : 'test',
 } as const);
 
 /**

@@ -144,16 +144,16 @@ export type BatchStop = CardStop | 'outboxPending';
  * `setPin` has no PIN state to report, and `unknown` says that instead of
  * claiming `notSet`.
  */
-export type PinState = 'set' | 'notSet' | 'unknown';
+export type PinState = 'set' | 'notSet' | 'unknown' | 'awaitingHolder';
 
 export function pinStateOf(
-  outcome: Pick<CardOutcome, 'phase' | 'stop' | 'ok'>,
+  outcome: Pick<CardOutcome, 'phase' | 'stop' | 'ok'> & Partial<Pick<CardOutcome, 'pinPolicy'>>,
 ): PinState {
   if (outcome.stop === 'pinNotSet') {
     return 'notSet';
   }
   if (outcome.ok) {
-    return 'set';
+    return outcome.pinPolicy === 'holder' ? 'awaitingHolder' : 'set';
   }
   return phaseIndex(outcome.phase) > phaseIndex('setPin') ? 'set' : 'unknown';
 }
@@ -164,9 +164,9 @@ export function pinStateOf(
  * programmed and unspendable.
  */
 export function isSpendable(
-  outcome: Pick<CardOutcome, 'ok' | 'stop' | 'pinState'>,
+  outcome: Pick<CardOutcome, 'ok' | 'stop' | 'pinState'> & {pending?: boolean},
 ): boolean {
-  return outcome.ok && outcome.stop === undefined && outcome.pinState === 'set';
+  return !outcome.pending && outcome.ok && outcome.stop === undefined && outcome.pinState === 'set';
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +271,8 @@ export interface BatchSummary {
   target: number;
   /** Installed, keyed and PIN-verified. */
   spendable: number;
+  /** Closed empty 4.1 cards ready for a holder to claim. */
+  readyForHolder: number;
   /** Programmed but the PIN did not verify (`pinNotSet`): must be zero (§ 10). */
   unspendable: number;
   /** Stopped before the install completed. */
@@ -304,9 +306,9 @@ export interface CardResult extends CardOutcome {
 
 export interface BatchActions {
   /** Start a batch. The config carries a PIN policy; it can never carry a value. */
-  start(config: BatchConfig): void;
+  start(config: BatchConfig): void | Promise<void>;
   /** Record one card: the only way card state enters the store. */
-  recordCard(result: CardResult): void;
+  recordCard(result: CardResult): Promise<boolean> | undefined;
   /** The loop's own transition; screens never set a phase or the index. */
   setLoop(
     update: Partial<Pick<LoopState, 'phase' | 'cardActive' | 'loadProgress'>>,
@@ -364,11 +366,14 @@ export function summarize(
   records: readonly RecordRow[],
 ): BatchSummary {
   let spendable = 0;
+  let readyForHolder = 0;
   let unspendable = 0;
   let pending = 0;
   for (const r of records) {
     if (r.stop === 'pinNotSet') {
       unspendable++;
+    } else if (!r.pending && r.ok && r.pinState === 'awaitingHolder') {
+      readyForHolder++;
     } else if (isSpendable(r)) {
       spendable++;
     }
@@ -380,8 +385,9 @@ export function summarize(
     attempted: records.length,
     target: config.count,
     spendable,
+    readyForHolder,
     unspendable,
-    failed: records.length - spendable - unspendable,
+    failed: records.filter(r => !r.ok && r.stop !== 'pinNotSet').length,
     pending,
     policy: config.pinPolicy,
   };
@@ -456,7 +462,7 @@ export interface StoreShape {
    * `batch` is null until a batch starts: BatchSetup has to call this before
    * there is anything to read an action from.
    */
-  startBatch(config: BatchConfig): void;
+  startBatch(config: BatchConfig): void | Promise<void>;
   batch: BatchView | null;
   /** The live loop, or null when no batch is running. */
   loop: LoopState | null;
@@ -590,19 +596,16 @@ export function StoreProvider({
     };
   }, [signedIn]);
 
-  const recordCard = useCallback((result: CardResult): void => {
+  const recordCard = useCallback((result: CardResult): Promise<boolean> | undefined => {
     const live = batchRef.current;
     if (!live || live.phase !== 'running') {
       throw new Error('recordCard outside a running batch');
     }
-    // § 8.5, "PIN: mandatory": every card this app provisions gets a PIN, so a
-    // recorded card always carries a resolved PIN state. A result claiming
-    // success without a verified PIN is a caller's bug: refuse it rather than
-    // let an unspendable card be counted as provisioned.
+    // A completed row must agree with the batch policy and the card's verified state.
     const pinState = pinStateOf(result);
-    if (result.ok && pinState !== 'set') {
+    if (result.ok && (result.pinPolicy !== live.config.pinPolicy || result.pinState !== pinState)) {
       throw new Error(
-        'recordCard: a successful run must carry a verified PIN (plan § 8.5); ' +
+        'recordCard: card PIN state does not match its batch policy; ' +
           'record the card as stopped instead',
       );
     }
@@ -651,7 +654,7 @@ export function StoreProvider({
     if (!row.pending) {
       return;
     }
-    apiRef.current?.postCard(row).then(
+    return apiRef.current?.postCard(row).then(
       () => {
         setBatch(b =>
           b
@@ -665,14 +668,18 @@ export function StoreProvider({
               }
             : b,
         );
+        return true;
       },
-      () => undefined, // still pending: the interval pass and the summary retry
+      e => {
+        if (e?.status === 401) signOut();
+        return false;
+      },
     );
-  }, []);
+  }, [signOut]);
 
   const actions = useMemo<BatchActions>(
     () => ({
-      start(config: BatchConfig): void {
+      start(config: BatchConfig): void | Promise<void> {
         if (!Number.isSafeInteger(config.count) || config.count < 1) {
           throw new Error('a batch is at least one card');
         }
@@ -686,14 +693,15 @@ export function StoreProvider({
         // Any PIN left from a previous batch goes first.
         pinSlot.wipe();
         batchPin?.wipe();
-        setBatch({
+        const begin = () => setBatch({
           config,
           phase: 'running',
           records: [],
           acknowledged: new Set<CardStop>(),
           loop: OPENING_LOOP,
         });
-        apiRef.current?.postBatch(config).catch(() => undefined);
+        const client = apiRef.current;
+        return client ? client.postBatch(config).then(begin) : begin();
       },
       recordCard,
       setLoop(update: Parameters<BatchActions['setLoop']>[0]): void {
@@ -740,30 +748,18 @@ export function StoreProvider({
   // The outbox's cadence: one pass on an interval while a batch has pending
   // rows, and one on foreground. Only rows still pending are posted, and the
   // answer flips exactly those rows.
-  const pendingKey = batch
-    ? batch.records
-        .filter(r => r.pending)
-        .map(r => `${r.id}@${r.at}`)
-        .join(',')
-    : '';
-  const retrying = session !== null && batch !== null && pendingKey !== '';
   useEffect(() => {
     const client = apiRef.current;
     const sess = session;
-    if (!retrying || !client || !sess || pendingKey === '') {
+    if (!client || !sess) {
       return;
     }
+    let active = true;
     const pass = (): void => {
       const live = batchRef.current;
-      if (!live) {
-        return;
-      }
-      const rows = live.records.filter(r => r.pending);
-      if (rows.length === 0) {
-        return;
-      }
+      const rows = live?.records.filter(r => r.pending) ?? [];
       client.retryPending(rows, sess).then(answered => {
-        if (answered.length === 0) {
+        if (!active || answered.length === 0) {
           return;
         }
         const key = new Set(answered.map(r => `${r.id}@${r.at}`));
@@ -779,8 +775,11 @@ export function StoreProvider({
               }
             : b,
         );
-      }, () => undefined);
+      }, e => {
+        if (active && e?.status === 401) signOut();
+      });
     };
+    pass();
     const timer = setInterval(pass, RETRY_INTERVAL_MS);
     const sub = AppState.addEventListener('change', state => {
       if (state === 'active') {
@@ -788,10 +787,11 @@ export function StoreProvider({
       }
     });
     return () => {
+      active = false;
       clearInterval(timer);
       sub.remove();
     };
-  }, [session, retrying, pendingKey]);
+  }, [session, signOut]);
 
   const view = useMemo<BatchView | null>(
     () => (batch ? viewOf(batch, actions) : null),
@@ -808,6 +808,8 @@ export function StoreProvider({
         apiRef.current?.resumeCheck?.(chip, shortId) ?? missing('the resume check'),
       resetCheck: (shortId, chip) =>
         apiRef.current?.resetCheck?.(shortId, chip) ?? missing('the reset check'),
+      prepareIssuance: (chip, slot0) =>
+        apiRef.current?.prepareIssuance?.(chip, slot0) ?? missing('the issuance journal'),
       attestCard: (shortId, attestPub, slot0) =>
         apiRef.current?.attestCard?.(shortId, attestPub, slot0) ?? missing('the card certificate'),
       registryCertKey: () =>

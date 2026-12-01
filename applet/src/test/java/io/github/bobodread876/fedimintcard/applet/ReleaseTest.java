@@ -85,6 +85,28 @@ class ReleaseTest {
     }
 
     @Test
+    void releasingANoteCommitsTheHashWithTheState() throws Exception {
+        TearHarnessTest.Card card = new TearHarnessTest.Card();
+        byte[] key = TearHarnessTest.readyNote(card);
+        byte[] txid = fill(32, 0x31);
+        assertSw(0x9000, card.tx(SIGN, 0, txid));
+        KeyPair testRegistry = new KeyPair(null, Registry.TEST_KEY);
+        byte[] authorization = release(testRegistry, key, 0, txid);
+        java.util.List<String> writes = new java.util.ArrayList<>();
+        TearHook.trace = writes;
+        try {
+            assertSw(0x9000, card.tx(RELEASE, 0, authorization));
+        } finally {
+            TearHook.trace = null;
+        }
+        String trace = String.join("\n", writes);
+        int clear = trace.indexOf("arrayCopy spentHash[0+32]");
+        assertTrue(clear >= 0 && clear < trace.indexOf("commit @release"), trace);
+        assertEquals(ST_NOTE, card.slotState());
+        assertArrayEquals(new byte[32], java.util.Arrays.copyOf((byte[]) card.field("spentHash"), 32));
+    }
+
+    @Test
     void aReleasedChangeSlotIsKeyedAgain() throws Exception {
         KeyPair kp = registry();
         CardTestSupport c = card(kp);

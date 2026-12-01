@@ -23,6 +23,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Serialize, Deserialize)]
 struct HeaderFile {
     header: String,
+    // Retain the displayed time for older readers. The raw Bitcoin header supplies the time
+    // on read, including caches that only contain the 80 header bytes.
+    #[serde(skip_deserializing)]
     time: u32,
 }
 
@@ -150,6 +153,24 @@ mod tests {
             }
         }
         unreachable!()
+    }
+
+    #[test]
+    fn cached_header_reloads_without_a_timestamp_and_still_requires_valid_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |value: serde_json::Value| {
+            std::fs::write(dir.path().join(HEADER_FILE), value.to_string()).unwrap();
+            Headers::new(None, dir.path()).latest()
+        };
+        let hex = fedimint_card_host_card::softkit::H900000;
+        let header: [u8; HEADER_LEN] = hex::decode(hex).unwrap().try_into().unwrap();
+        assert_eq!(load(serde_json::json!({"header":hex})), Some(header));
+        assert_eq!(load(serde_json::json!({"header":hex,"time":0})), Some(header));
+        assert_eq!(load(serde_json::json!({"header":"invalid hex"})), None);
+        assert_eq!(load(serde_json::json!({"header":"00"})), None);
+        let mut bad_work = header;
+        bad_work[79] ^= 1;
+        assert_eq!(load(serde_json::json!({"header":hex::encode(bad_work)})), None);
     }
 
     #[test]

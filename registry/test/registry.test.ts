@@ -5,7 +5,7 @@ import {bls12_381} from '@noble/curves/bls12-381.js';
 import {p256} from '@noble/curves/nist.js';
 
 import {applySetup, LOGIN_MAX_ATTEMPTS, parseSetup} from '../src/auth';
-import {decrypt, nextBackupAt} from '../src/backup';
+import {decrypt, nextBackupAt, snapshot} from '../src/backup';
 import {migrate, MIGRATIONS} from '../src/db';
 import {fromHex, sha256Hex, toHex} from '../src/http';
 import {deriveManagerKeys, issueManagerKeys, parseMaster} from '../src/managerKeys';
@@ -104,11 +104,13 @@ async function newBatch(token: string): Promise<number> {
 }
 
 /** A till, which reports the test mint's keys for FED as a till does at startup. */
-async function newTill(token: string, name = 'front desk'): Promise<{till_id: number; token: string}> {
+async function newTill(token: string, name = 'front desk', mintVersion: 'v1' | 'v2' = 'v1'): Promise<{till_id: number; token: string}> {
   const res = await post('/tills', token, {name});
   expect(res.status).toBe(200);
   const till = (await res.json()) as {till_id: number; token: string};
-  expect((await post('/federations', till.token, {federation_id: FED, tbs_pks: TBS_PKS})).status).toBe(200);
+  expect((await post('/registry/federation-keys', token, {federation_id: FED, mint_version: mintVersion, tbs_pks: TBS_PKS})).status).toBe(200);
+  expect((await call('PUT', `/tills/${till.till_id}/slot-key-access`, token, {enabled: true})).status).toBe(200);
+  expect((await post(mintVersion === 'v2' ? '/federations/mintv2' : '/federations', till.token, {federation_id: FED, tbs_pks: TBS_PKS})).status).toBe(200);
   return till;
 }
 
@@ -418,6 +420,11 @@ describe('tills', () => {
     expect((await call('DELETE', `/tills/${mine.till_id}`, other)).status).toBe(404);
     const theirs = await newTill(other);
     expect((await get(`/cards/${shortId}/state`, theirs.token)).status).toBe(404);
+    const route = `/cards/${shortId}/rejection-status`;
+    expect((await post(route, null, {txid: txid(7)})).status).toBe(401);
+    expect((await post(route, token, {txid: txid(7)})).status).toBe(403);
+    expect((await post(route, theirs.token, {txid: txid(7)})).status).toBe(404);
+    expect((await post(route, mine.token, {})).status).toBe(400);
   });
 });
 
@@ -439,6 +446,19 @@ describe('till claims (docs/TILL-CLAIM.md)', () => {
     return (await res.json()) as Started;
   }
   const pollOf = (c: Started, secret = c.poll_secret) => post(`/till-claims/${c.claim_id}/poll`, null, {poll_secret: secret});
+
+  it('checks claim expiration again when issuing the credential', async () => {
+    const token = await signIn();
+    const claim = await started();
+    expect((await post(`/till-claims/${claim.code}/approve`, token, {})).status).toBe(200);
+    const {pollClaim} = await import('../src/claims');
+    await runInDurableObject(stub(), async (_, st) => {
+      const expires = Number(st.storage.sql.exec('SELECT expires_at FROM till_claims WHERE claim_id=?', claim.claim_id).one().expires_at);
+      const clock = vi.fn().mockReturnValueOnce(expires - 1).mockReturnValue(expires);
+      await expect(pollClaim(st.storage, claim.claim_id, {poll_secret: claim.poll_secret}, clock)).rejects.toThrow('no claim');
+      expect(st.storage.sql.exec('SELECT COUNT(*) AS n FROM tills').one().n).toBe(0);
+    });
+  });
 
   it('runs the whole flow: start, read, approve, poll pending then the token once, and the claim is gone', async () => {
     const c = await started('Front counter');
@@ -467,6 +487,7 @@ describe('till claims (docs/TILL-CLAIM.md)', () => {
     // The token is a till's like any other, listed under the approving operator.
     const {tills} = (await (await get('/tills', token)).json()) as {tills: {till_id: number; name: string}[]};
     expect(tills).toEqual([expect.objectContaining({till_id: done.till_id, name: 'Front counter'})]);
+    expect((await post('/registry/federation-keys', token, {federation_id: FED, mint_version: 'v1', tbs_pks: TBS_PKS})).status).toBe(200);
     expect((await post('/federations', done.token, {federation_id: FED, tbs_pks: TBS_PKS})).status).toBe(200);
     const {shortId} = await cardWithNote(token);
     expect((await get(`/cards/${shortId}/state`, done.token)).status).toBe(200);
@@ -681,24 +702,34 @@ describe('card state', () => {
     expect((await post(`/cards/${shortId}/intent`, till.token, occupied)).status).toBe(409);
   });
 
-  it('accepted: inputs spent, change live with its signature; a repeat is a replay, a different answer 409', async () => {
+  it.each(['v1', 'v2'] as const)('accepted %s charge keeps its spent input after a second till reports a late rejection', async version => {
     const token = await signIn();
-    const till = await newTill(token);
+    const till = await newTill(token, 'sale', version);
+    const other = await newTill(token, 'reconciliation', version);
     const {shortId} = await cardWithNote(token);
     // The change goes under slot 1's current key, as a till's change does.
     const change = '02' + slots(shortId)[1]!;
     await post(`/cards/${shortId}/intent`, till.token, intent(0, {change: [{slot: 1, amount_msat: 24_000, nonce: change, blinding_key: 'e'.repeat(64), out_idx: 1}]}));
     expect((await post(`/cards/${shortId}/outcome`, till.token, {txid: txid(7), accepted: true, change: []})).status).toBe(400);
-    const outcome = {txid: txid(7), accepted: true, change: [{nonce: change, signature: sign(change, 24_000)}]};
+    const signed = {txid: txid(7), tx_hex: 'cd'.repeat(120)};
+    expect((await post(`/cards/${shortId}/submitted`, till.token, signed)).status).toBe(200);
+    const outcome = {txid: txid(7), accepted: true, change: [{nonce: change, signature: toHex(messageOf(fromHex(change), version).multiply(tierSecret(24_000)).toBytes())}]};
     const res = await post(`/cards/${shortId}/outcome`, till.token, outcome);
     // The answer carries the registry's signature on the new note (DESIGN § 6).
     const answered = (await res.json()) as {notes: {reg_sig: string}[]};
-    expect(answered).toEqual({ok: true, version: 2, replayed: false, notes: [{slot: 1, nonce: change, reg_sig: expect.stringMatching(/^30[0-9a-f]+$/)}]});
+    expect(answered).toEqual({ok: true, version: 3, replayed: false, notes: [{slot: 1, nonce: change, reg_sig: expect.stringMatching(/^30[0-9a-f]+$/)}]});
     const s = await state(till.token, shortId);
     expect(s.open_txs).toEqual([]);
-    expect(s.notes).toEqual([expect.objectContaining({slot: 1, status: 'live', signature: sign(change, 24_000), amount_msat: 24_000})]);
-    expect(await (await post(`/cards/${shortId}/outcome`, till.token, outcome)).json()).toEqual({ok: true, version: 2, replayed: true, notes: answered.notes});
-    expect((await post(`/cards/${shortId}/outcome`, till.token, {txid: txid(7), accepted: false})).status).toBe(409);
+    expect(s.notes).toEqual([expect.objectContaining({slot: 1, status: 'live', signature: toHex(messageOf(fromHex(change), version).multiply(tierSecret(24_000)).toBytes()), amount_msat: 24_000})]);
+    expect(await (await post(`/cards/${shortId}/outcome`, till.token, outcome)).json()).toEqual({ok: true, version: 3, replayed: true, notes: answered.notes});
+    for (const path of ['rejection', 'outcome']) {
+      const late = {txid: signed.txid, accepted: false, observed_signed_hex: signed.tx_hex};
+      expect((await post(`/cards/${shortId}/${path}`, other.token, late)).status).toBe(409);
+      expect(await state(other.token, shortId)).toEqual(s);
+    }
+    const releases = await runInDurableObject(stub(), (_, st) =>
+      st.storage.sql.exec('SELECT 1 FROM releases WHERE short_id=? AND txid=?', shortId, signed.txid).toArray().length);
+    expect(releases).toBe(0);
   });
 
   it('rejected: change dead, inputs still live', async () => {
@@ -757,28 +788,53 @@ describe('card state', () => {
     await post(`/cards/${shortId}/outcome`, second.token, {txid: txid(7), accepted: false});
     const late = await post(`/cards/${shortId}/submitted`, first.token, {txid: txid(7), tx_hex: 'cd'.repeat(120)});
     expect(late.status).toBe(409);
+    const status = await post(`/cards/${shortId}/rejection-status`, first.token, {txid: txid(7)});
+    expect(await status.json()).toEqual({ok: true, short_id: shortId, txid: txid(7), observed_signed_hex: null});
   });
 
-  it('a rejected charge is not accepted for sending, even for the bytes it already holds', async () => {
+  it('keeps a reported signed rejection held and reconciles a later acceptance', async () => {
     const token = await signIn();
-    const first = await newTill(token, 'first');
-    const second = await newTill(token, 'second');
+    const till = await newTill(token);
     const {shortId} = await cardWithNote(token);
-    await post(`/cards/${shortId}/intent`, first.token, intent(0));
+    await post(`/cards/${shortId}/intent`, till.token, intent(0));
     const signed = {txid: txid(7), tx_hex: 'cd'.repeat(120)};
-    // The second till read the card before the bytes were taken, and records the charge rejected.
-    const open = (await (await get(`/cards/${shortId}/state`, second.token)).json()) as {
-      open_txs: {signed_hex: string | null}[];
-    };
-    expect(open.open_txs[0]!.signed_hex).toBeNull();
-    expect((await post(`/cards/${shortId}/submitted`, first.token, signed)).status).toBe(200);
-    expect((await post(`/cards/${shortId}/outcome`, second.token, {txid: txid(7), accepted: false})).status).toBe(200);
-    // The first till posts the same bytes again: 409, so it does not send them.
-    const again = await post(`/cards/${shortId}/submitted`, first.token, signed);
-    expect(again.status).toBe(409);
-    expect((await post(`/cards/${shortId}/submitted`, second.token, signed)).status).toBe(409);
-    const s = await state(first.token, shortId);
-    expect(s.notes).toEqual([expect.objectContaining({slot: 0, status: 'live'})]);
+    expect((await post(`/cards/${shortId}/submitted`, till.token, signed)).status).toBe(200);
+    const url = `/cards/${shortId}/rejection`;
+    const reject = {txid: signed.txid, accepted: false};
+    expect((await post(`/cards/${shortId}/outcome`, till.token, reject)).status).toBe(409);
+    expect((await post(url, till.token, {...reject, accepted: true})).status).toBe(400);
+    expect((await post(url, till.token, reject)).status).toBe(409);
+    expect((await post(url, till.token, {...reject, observed_signed_hex: 'ab'})).status).toBe(409);
+    const current = await state(till.token, shortId);
+    expect(current.open_txs).toEqual([expect.objectContaining({signed_hex: signed.tx_hex})]);
+    const checked = {...reject, observed_signed_hex: signed.tx_hex};
+    for (const path of ['rejection', 'outcome']) {
+      expect((await post(`/cards/${shortId}/${path}`, till.token, checked)).status).toBe(409);
+      expect(await state(till.token, shortId)).toEqual(current);
+    }
+    const accepted = {txid: signed.txid, accepted: true, change: [{nonce: nonce(2), signature: sign(nonce(2), 24_000)}]};
+    expect((await post(`/cards/${shortId}/outcome`, till.token, accepted)).status).toBe(200);
+    expect((await state(till.token, shortId)).open_txs).toEqual([]);
+  });
+
+  it('leaves legacy signed rejection receipts inconclusive, including after a retry', async () => {
+    const operator = await signIn();
+    const till = await newTill(operator);
+    const {shortId} = await cardWithNote(operator);
+    const id = txid(7);
+    const signed = 'cd'.repeat(120);
+    await post(`/cards/${shortId}/intent`, till.token, intent(0));
+    await post(`/cards/${shortId}/submitted`, till.token, {txid: id, tx_hex: signed});
+    await runInDurableObject(stub(), (_, st) => {
+      st.storage.sql.exec("UPDATE card_txs SET status='rejected', outcome=? WHERE txid=?",
+        JSON.stringify({accepted:false,change:[],matched_signed_rejection:true,releases_complete:true}), id);
+      st.storage.sql.exec('INSERT INTO releases VALUES (?,0,?,?,1)',shortId,id,'historical');
+    });
+    const state = await (await get(`/cards/${shortId}/state`,till.token)).json() as {releases: unknown[]};
+    expect(state.releases).toEqual([]);
+    const response = await post(`/cards/${shortId}/rejection-status`, till.token, {txid: id});
+    expect(await response.json()).toMatchObject({observed_signed_hex: null});
+    expect((await post(`/cards/${shortId}/rejection`, till.token, {txid:id,accepted:false,observed_signed_hex:signed})).status).toBe(409);
   });
 
   it('an accepted charge still answers 200 to a repeat of its bytes', async () => {
@@ -794,6 +850,8 @@ describe('card state', () => {
       change: [{nonce: nonce(2), signature: sign(nonce(2), 24_000)}],
     });
     expect(accepted.status).toBe(200);
+    const read = await post(`/cards/${shortId}/rejection-status`, till.token, {txid: signed.txid});
+    expect(await read.json()).toEqual({ok: true, short_id: shortId, txid: signed.txid, observed_signed_hex: null});
     const again = await post(`/cards/${shortId}/submitted`, till.token, signed);
     expect(again.status).toBe(200);
     expect(await again.json()).toEqual(expect.objectContaining({ok: true, replayed: true}));
@@ -946,6 +1004,42 @@ describe('O4: mint keys, and every live note verified', () => {
     expect(((await (await get('/registry/federations', token)).json()) as {federations: unknown[]}).federations).toEqual([]);
   });
 
+  it('enrolls the initial mint configuration only under an operator session and scopes trust by operator', async () => {
+    const token = await signIn();
+    const {token: till} = await (await post('/tills', token, {name: 'front'})).json() as {token: string};
+    const config = {federation_id: FED, mint_version: 'v1', tbs_pks: TBS_PKS};
+    const approve = (where: string, keys = config) => post('/registry/federation-keys', where, keys);
+    expect((await approve(till)).status).toBe(403);
+    await hook('/test/operator', {name: 'second', password: PASSWORD});
+    expect((await approve(await signIn('second'))).status).toBe(200);
+    expect((await post('/federations', till, config)).status).toBe(409);
+    expect((await approve(token)).status).toBe(200);
+    expect((await approve(token)).status).toBe(200);
+    expect((await post('/federations', till, config)).status).toBe(200);
+    const conflicting = {...config, tbs_pks: {'1000': TBS_PKS['1000']!}};
+    expect((await approve(token, conflicting)).status).toBe(409);
+    expect((await post('/federations', till, config)).status).toBe(200);
+  });
+
+  it('keeps the card version and pending outcome intact when change contains repeated identifiers', async () => {
+    const token = await signIn();
+    const till = await newTill(token);
+    const {shortId} = await cardWithNote(token);
+    const path = `/cards/${shortId}`;
+    const first = {slot: 1, nonce: nonce(2), amount_msat: 24000, blinding_key: 'e'.repeat(64), out_idx: 1};
+    const second = {...first, slot: 2, nonce: nonce(3), out_idx: 2};
+    for (const invalid of [{...second, nonce: first.nonce}, {...second, out_idx: first.out_idx}]) {
+      expect((await post(path + '/intent', till.token, intent(0, {change: [first, invalid]}))).status).toBe(400);
+    }
+    expect((await state(token, shortId)).version).toBe(0);
+    expect((await post(path + '/intent', till.token, intent(0))).status).toBe(200);
+    const entry = {nonce: first.nonce, signature: sign(first.nonce, first.amount_msat)};
+    const outcome = (change: typeof entry[]) => post(path + '/outcome', till.token, {txid: txid(7), accepted: true, change});
+    expect((await outcome([entry, entry])).status).toBe(400);
+    expect((await state(token, shortId)).version).toBe(1);
+    expect((await outcome([entry])).status).toBe(200);
+  });
+
   it('records each federation’s mint scheme with its keys and preserves it on replay', async () => {
     const token = await signIn();
     const till = await newTill(token);
@@ -955,6 +1049,8 @@ describe('O4: mint keys, and every live note verified', () => {
     expect((await post('/federations', till.token, report)).status).toBe(400);
     expect((await post(v2, till.token, {...report, federation_id: FED, name: 'invalid update'})).status).toBe(409);
     expect(await (await get('/registry/federations', token)).json()).toMatchObject({federations: []});
+    expect((await post(v2, till.token, report)).status).toBe(409);
+    expect((await post('/registry/federation-keys', token, report)).status).toBe(200);
     const registered = await post(v2, till.token, report);
     expect(registered.status).toBe(200);
     expect(await registered.json()).toEqual({ok: true, mint_version: 'v2', federation_id: report.federation_id});
@@ -1038,11 +1134,34 @@ describe('O4: holder loading', () => {
     expect(JSON.stringify(body)).not.toMatch(/amount|signature|notes|2048000/);
   });
 
+  it('binds an invoice to the registered key and verifies a tapped full key on request', async () => {
+    const {shortId, token} = await freshCard();
+    const pub = p256.getPublicKey(new Uint8Array(32).fill(7), false);
+    const cert = (await (await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: toHex(pub)})).json() as {cert:string}).cert;
+    const attest = cert.slice(66,132);
+    const url = `https://r.test/cards/${shortId}/slots`;
+    const slot0 = slots(shortId)[0]!;
+    const topupId = '0123456789abcdef';
+    const invoice = await SELF.fetch(url, {headers: {'X-Topup-Id': topupId}});
+    expect(invoice.status).toBe(200);
+    expect(await invoice.json()).toMatchObject({
+      target_commitment: await sha256Hex(`fedimintcard/topup/v1/${topupId}/${slot0}/${attest}`),
+    });
+    const match = await SELF.fetch(url, {headers: {'X-Card-Identity': `${slot0}/${attest}`}});
+    expect(await match.json()).toMatchObject({identity_checked: true});
+    const wrong = await SELF.fetch(url, {headers: {'X-Card-Identity': `${key(9, shortId)}/${attest}`}});
+    expect(wrong.status).toBe(409);
+    const replacement = p256.getPublicKey(new Uint8Array(32).fill(8), false);
+    expect((await post(`/registry/cards/${shortId}/attestation`, token, {attest_pub: toHex(replacement)})).status).toBe(409);
+    expect((await SELF.fetch(url, {headers: {'X-Card-Identity': `${slot0}/${attest}`}})).status).toBe(200);
+  });
+
   it('certifies a mint v2 holder note only after its v2 signature verifies', async () => {
     const token = await signIn();
     const till = await (await post('/tills', token, {name: 'v2 till'})).json() as {token: string};
     const amount = 1024;
     const pk = toHex(bls12_381.G2.Point.BASE.multiply(tierSecret(amount)).toBytes());
+    expect((await post('/registry/federation-keys', token, {federation_id: FED, mint_version: 'v2', tbs_pks: {[amount]: pk}})).status).toBe(200);
     expect((await post('/federations/mintv2', till.token, {federation_id: FED, tbs_pks: {[amount]: pk}})).status).toBe(200);
     const shortId = '1a2b3c4d';
     expect((await post('/registry/cards', token, card({short_id: shortId, batch_id: await newBatch(token)}))).status).toBe(200);
@@ -1068,6 +1187,22 @@ describe('O4: holder loading', () => {
     expect((await post('/cards/99999999/load', null, load('99999999', 0, [[1, 1_000]]))).status).toBe(404);
     expect((await post('/cards/99999999/load/outcome', null, signed('99999999', [[1, 1_000]]))).status).toBe(404);
     expect((await get('/cards/XYZ/slots', null)).status).toBe(400);
+  });
+
+  it('rejects repeated holder note IDs and leaves the original load available for a correct receipt', async () => {
+    const {shortId} = await freshCard();
+    const path = `/cards/${shortId}/load`;
+    const tiers: [number, number][] = [[1, 4_096_000], [3, 1_024_000]];
+    const request = load(shortId, 0, tiers);
+    const pair = request.notes;
+    const invalid = {...request, notes: [pair[0], {...pair[1], nonce: pair[0]!.nonce}]};
+    expect((await post(path, null, invalid)).status).toBe(400);
+    expect((await slotsOf(shortId)).version).toBe(0);
+    expect((await post(path, null, request)).status).toBe(200);
+    const receipt = {...signed(shortId, tiers), accepted: true};
+    expect((await post(path + '/outcome', null, {...receipt, notes: [...receipt.notes, receipt.notes[0]]})).status).toBe(400);
+    expect((await slotsOf(shortId)).version).toBe(1);
+    expect((await post(path + '/outcome', null, receipt)).status).toBe(200);
   });
 
   it('loads from a holder’s wallet: pending, then live once every signature verifies', async () => {
@@ -1174,6 +1309,22 @@ describe('O4: holder loading', () => {
     expect((await post(`/cards/${shortId}/load/outcome`, null, signed(shortId, [[1, 1_000], [3, 24_000]]))).status).toBe(409);
   });
 
+  it('holds an expired load while an offline change opening is reserved on its slot', async () => {
+    const {till, shortId} = await freshCard();
+    const notes: [number, number][] = [[5, 8_192_000]];
+    expect((await post(`/cards/${shortId}/load`, null, load(shortId, 0, notes))).status).toBe(200);
+    await runInDurableObject(stub(), (_, st) => {
+      st.storage.sql.exec('UPDATE holder_loads SET expires_at = ?', Date.now() - 1);
+    });
+    expect((await slotsOf(shortId)).free.map(s => s.slot)).toContain(5);
+    const hold = await post(`/cards/${shortId}/stranded`, till.token, {slots: [{kind: 'change', slot: 5, txid: txid(66)}]});
+    expect(hold.status).toBe(200);
+    expect(await hold.json()).toMatchObject({held: [5]});
+    const before = await state(till.token, shortId);
+    expect((await post(`/cards/${shortId}/load/outcome`, null, signed(shortId, notes))).status).toBe(409);
+    expect(await state(till.token, shortId)).toEqual(before);
+  });
+
   it('finishes an expired load late while its slots are untouched', async () => {
     const {till, shortId} = await freshCard();
     await post(`/cards/${shortId}/load`, null, load(shortId, 0, [[5, 8_192_000]]));
@@ -1272,8 +1423,9 @@ describe('O5: per-card manager keys', () => {
 
   it('derives with HKDF-SHA256 exactly as WebCrypto does: per chip, per master, 16 bytes each', async () => {
     const master = parseMaster(MASTER)!;
-    const a = deriveManagerKeys(master, CHIP);
-    expect(deriveManagerKeys(master, CHIP)).toEqual(a);
+    const issuance = new Uint8Array(32).fill(3);
+    const a = deriveManagerKeys(master, CHIP, issuance);
+    expect(deriveManagerKeys(master, CHIP, issuance)).toEqual(a);
     const ikm = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveBits']);
     for (const [label, value] of [['gp-enc', a.enc], ['gp-mac', a.mac], ['gp-dek', a.dek]] as const) {
       const bits = await crypto.subtle.deriveBits(
@@ -1281,7 +1433,7 @@ describe('O5: per-card manager keys', () => {
           name: 'HKDF',
           hash: 'SHA-256',
           salt: new TextEncoder().encode('fedimintcard/card-manager/v1'),
-          info: new TextEncoder().encode(label + CHIP),
+          info: new TextEncoder().encode(`${label}:${CHIP}:${toHex(issuance)}`),
         },
         ikm,
         128,
@@ -1289,8 +1441,8 @@ describe('O5: per-card manager keys', () => {
       expect(value).toBe(toHex(new Uint8Array(bits)));
     }
     expect(new Set([a.enc, a.mac, a.dek]).size).toBe(3);
-    const otherChip = deriveManagerKeys(master, OTHER_CHIP);
-    const otherMaster = deriveManagerKeys(parseMaster('ff'.repeat(32))!, CHIP);
+    const otherChip = deriveManagerKeys(master, OTHER_CHIP, issuance);
+    const otherMaster = deriveManagerKeys(parseMaster('ff'.repeat(32))!, CHIP, issuance);
     for (const other of [otherChip, otherMaster]) {
       expect(other.enc).not.toBe(a.enc);
       expect(other.mac).not.toBe(a.mac);
@@ -1304,7 +1456,7 @@ describe('O5: per-card manager keys', () => {
   it('escrows on the first ask and answers the identical set on every repeat', async () => {
     const token = await signIn();
     const first = await keysOf(await post('/registry/manager-keys', token, {chip: CHIP}));
-    expect(first).toEqual({ok: true, ...deriveManagerKeys(parseMaster(MASTER)!, CHIP)});
+    expect(first).toMatchObject({ok: true, chip: CHIP, enc: expect.stringMatching(/^[0-9a-f]{32}$/)});
     expect(first.key_version).toBe(1);
     expect(await keysOf(await post('/registry/manager-keys', token, {chip: CHIP}))).toEqual(first);
     await runInDurableObject(stub(), async (_i, state) => {
@@ -1462,6 +1614,19 @@ describe('O5: reset in the provisioner', () => {
     expect(c.reasons).toEqual(['1 live note, 1024000 msat', '1 pending note, 24000 msat', '1 open charge at a till']);
   });
 
+  it('replays the original issuance, waits for its reset, then accepts the next identity', async () => {
+    const token = await signIn();
+    const first = await provisioned(token);
+    const old = card({short_id: OLD, batch_id: first, chip: CHIP});
+    expect((await post('/registry/cards', token, old)).status).toBe(200);
+    const batch_id = await newBatch(token);
+    const replacement = card({short_id: '33ea4002', chip: CHIP, batch_id});
+    expect((await post('/registry/cards', token, replacement)).status).toBe(409);
+    expect((await post(`/registry/cards/${OLD}/reset`, token, done())).status).toBe(200);
+    expect((await post('/registry/cards', token, replacement)).status).toBe(200);
+    expect((await post('/registry/cards', token, replacement)).status).toBe(200);
+  });
+
   it('refuses while a holder’s load is open, and not once it has expired', async () => {
     const token = await signIn();
     await newTill(token);
@@ -1526,9 +1691,9 @@ describe('O5: reset in the provisioner', () => {
     const listed = (await (await get(`/registry/cards?batch_id=${batchId}`, token)).json()) as {cards: {short_id: string; reset_at: number | null}[]};
     expect(listed.cards.map(c => [c.short_id, c.reset_at !== null])).toEqual([[OLD, true]]);
 
-    // The chip is released: another operator now gets its keys (the same bytes) and owns it.
+    // The chip is released: another operator now gets fresh keys and owns it.
     const theirs = (await (await post('/registry/manager-keys', them, {chip: CHIP})).json()) as {enc: string};
-    expect(theirs.enc).toBe(keys.enc);
+    expect(theirs.enc).not.toBe(keys.enc);
     expect((await post('/registry/manager-keys', token, {chip: CHIP})).status).toBe(409);
     // A late repeat from the first phone still changes nothing: their escrow stays.
     expect((await post(`/registry/cards/${OLD}/reset`, token, done())).status).toBe(200);
@@ -1577,7 +1742,13 @@ describe('O5: reset in the provisioner', () => {
     const token = await signIn();
     await provisioned(token);
     const batchId = await newBatch(token);
-    expect((await post('/registry/cards', token, card({short_id: '5e5e5e5e', batch_id: batchId, chip: CHIP}))).status).toBe(200);
+    const second = card({short_id: '5e5e5e5e', batch_id: batchId});
+    expect((await post('/registry/cards', token, {...second, chip: CHIP})).status).toBe(409);
+    // Older snapshots can already have two live identities on one chip.
+    expect((await post('/registry/cards', token, second)).status).toBe(200);
+    await runInDurableObject(stub(), (_, st) => {
+      st.storage.sql.exec('UPDATE cards SET chip = ? WHERE short_id = ?', CHIP, '5e5e5e5e');
+    });
     expect((await post('/registry/manager-keys', token, {chip: CHIP, short_id: '5e5e5e5e'})).status).toBe(200);
     expect((await post(`/registry/cards/${OLD}/reset`, token, done())).status).toBe(409);
   });
@@ -1617,9 +1788,9 @@ describe('O5: reset by chip, a card that never reached a holder', () => {
     ...over,
   });
   /** The stopped install's row: the card posted with its PIN not set. */
-  async function stoppedRow(token: string, shortId = OLD) {
+  async function stoppedRow(token: string, shortId = OLD, chip = CHIP) {
     const batchId = await newBatch(token);
-    expect((await post('/registry/cards', token, card({short_id: shortId, batch_id: batchId, chip: CHIP, pin_set: false}))).status).toBe(200);
+    expect((await post('/registry/cards', token, card({short_id: shortId, batch_id: batchId, chip, pin_set: false}))).status).toBe(200);
   }
   const escrow = async (token: string) => expect((await post('/registry/manager-keys', token, {chip: CHIP})).status).toBe(200);
 
@@ -1732,9 +1903,9 @@ describe('O5: finishing a card lifted after its rotation', () => {
     return (await res.json()) as {known: boolean; resumable: boolean; reasons: string[]; live_notes: number};
   };
   /** A row an older build could have posted: the card stopped with its PIN not set. */
-  async function stoppedRow(token: string, shortId = OLD) {
+  async function stoppedRow(token: string, shortId = OLD, chip = CHIP) {
     const batchId = await newBatch(token);
-    expect((await post('/registry/cards', token, card({short_id: shortId, batch_id: batchId, chip: CHIP, pin_set: false}))).status).toBe(200);
+    expect((await post('/registry/cards', token, card({short_id: shortId, batch_id: batchId, chip, pin_set: false}))).status).toBe(200);
     return batchId;
   }
   const finished = (batchId: number, over: Partial<Record<string, unknown>> = {}) =>
@@ -1746,6 +1917,28 @@ describe('O5: finishing a card lifted after its rotation', () => {
     });
     return out;
   };
+
+  it('withholds other operators’ stopped rows and amounts in reset and resume decisions', async () => {
+    const token = await signIn();
+    await stoppedRow(token);
+    const foreignId = '78cd0012';
+    const them = await other();
+    const foreignBatch = await newBatch(them);
+    const foreign = card({short_id: foreignId, batch_id: foreignBatch, pin_set: false});
+    expect((await post('/registry/cards', them, {...foreign, chip: CHIP})).status).toBe(409);
+    expect((await post('/registry/manager-keys', them, {chip: CHIP})).status).toBe(409);
+    // A historical database may already carry two owners' records for one chip.
+    expect((await post('/registry/cards', them, foreign)).status).toBe(200);
+    await runInDurableObject(stub(), (_, st) => {
+      st.storage.sql.exec('UPDATE cards SET chip = ? WHERE short_id = ?', CHIP, foreignId);
+    });
+    await hook('/test/note', {short_id: foreignId, nonce: nonce(13), slot: 0, amount_msat: 24000, signature: 'c'.repeat(96)});
+    const reset = await (await get(`/registry/cards/${OLD}/reset-check?chip=${CHIP}`, token)).json();
+    expect(reset).toMatchObject({resettable: false, live_notes: 0, live_msat: 0, reasons: ['this chip has an unresolved ownership conflict']});
+    const resume = await resumeCheck(token);
+    expect(resume).toMatchObject({resumable: false, live_notes: 0, reasons: ['this chip has an unresolved ownership conflict']});
+    expect(JSON.stringify([reset, resume])).not.toContain(foreignId);
+  });
 
   it('a card ops has no row for may be finished; the post stores the new card and nothing for the old id', async () => {
     const token = await signIn();
@@ -1802,7 +1995,7 @@ describe('O5: finishing a card lifted after its rotation', () => {
     await stoppedRow(them);
     const c = await resumeCheck(token);
     expect(c.resumable).toBe(false);
-    expect(c.reasons[0]).toContain('another operator');
+    expect(c.reasons).toEqual(['this chip has an unresolved ownership conflict']);
     const batchId = await newBatch(token);
     expect((await post('/registry/cards', token, finished(batchId))).status).toBe(409);
     expect(await replacedBy(OLD)).toBeNull();
@@ -1814,7 +2007,7 @@ describe('O5: finishing a card lifted after its rotation', () => {
     expect((await post('/registry/cards', token, card({short_id: NEW, batch_id: batchId, chip: 'cplc-v1:' + '2'.repeat(24), supersedes: pinned}))).status).toBe(409);
 
     // A stopped row of this operator's, on another chip than the one being finished.
-    await stoppedRow(token, '4a4b4c4d');
+    await stoppedRow(token, '4a4b4c4d', 'cplc-v1:' + '4'.repeat(24));
     expect((await resumeCheck(token, '4a4b4c4d', 'cplc-v1:' + '3'.repeat(24))).reasons).toContain('ops recorded card 4a4b4c4d on another chip');
   });
 
@@ -2230,6 +2423,32 @@ describe('split keying: a 32-slot card registered with keys for slots 0-7', () =
     const free = (await (await get(`/cards/${SHORT}/slots`, null)).json()) as SlotsBody;
     expect(free.version).toBe(1);
     expect(free.free.map(f => f.slot)).toEqual(range(0, 9));
+  });
+
+  it('only its operator may grant a reader key writes; revoking preserves identical replays', async () => {
+    const {token} = await split();
+    const fresh = await (await post('/tills', token, {name: 'second register'})).json() as {till_id: number; token: string};
+    const grant = `/tills/${fresh.till_id}/slot-key-access`;
+    const first = () => post(`/cards/${SHORT}/slots/8/key`, fresh.token, {pubkey: all[8]});
+    const rotate = () => call('PUT', `/cards/${SHORT}/slots/8`, fresh.token,
+      {version: 1, old_pubkey: all[8], pubkey: key(90)});
+    expect(await (await get('/tills', token)).json()).toMatchObject({tills: expect.arrayContaining([
+      expect.objectContaining({till_id: fresh.till_id, slot_key_writer: false}),
+    ])});
+    expect((await first()).status).toBe(403);
+    await hook('/test/operator', {name: 'neighbour', password: PASSWORD});
+    expect((await call('PUT', grant, await signIn('neighbour'), {enabled: true})).status).toBe(404);
+    expect((await call('PUT', grant, fresh.token, {enabled: true})).status).toBe(403);
+    expect((await call('PUT', grant, token, {enabled: true})).status).toBe(200);
+    expect((await first()).status).toBe(200);
+    expect((await call('PUT', grant, token, {enabled: false})).status).toBe(200);
+    expect(await (await first()).json()).toMatchObject({version: 1, replayed: true});
+    expect((await rotate()).status).toBe(403);
+    expect((await call('PUT', grant, token, {enabled: true})).status).toBe(200);
+    expect((await rotate()).status).toBe(200);
+    expect((await call('PUT', grant, token, {enabled: false})).status).toBe(200);
+    expect(await (await rotate()).json()).toMatchObject({version: 2});
+    expect((await state(token, SHORT)).version).toBe(2);
   });
 
   it('keys several slots in one call, all or nothing', async () => {
@@ -2770,6 +2989,12 @@ describe('offline snapshot restore', () => {
     const token = await signIn();
     await cardWithNote(token);
     const till = await newTill(token);
+    const reservation = '80bb11aa';
+    const slot0 = slots(reservation)[0]!;
+    const attest_pub = toHex(p256.Point.BASE.toBytes(false));
+    const issued = await post(`/registry/cards/${reservation}/attestation`, token, {slot0, attest_pub});
+    expect(issued.status).toBe(200);
+    const {cert} = await issued.json() as {cert: string};
     const r = await stub().fetch('https://registry.internal/internal/backup', {method: 'POST'});
     const {key} = (await r.json()) as {key: string};
     const snap = await decrypt(await (await env.BACKUPS!.get(key))!.text(), BACKUP_IDENTITY);
@@ -2783,13 +3008,95 @@ describe('offline snapshot restore', () => {
       expect(() => restoreSnapshot(st.storage, bad)).toThrow();
       expect(st.storage.sql.exec('SELECT * FROM operators').toArray()).toHaveLength(0);
       restoreSnapshot(st.storage, snap);
+      // A restart of this fully restored database must keep it serviceable even
+      // though the importer disabled its old credentials.
+      migrate(st.storage);
+      expect(st.storage.sql.exec('SELECT id FROM restore_quarantine').toArray()).toEqual([]);
+      expect(st.storage.sql.exec('SELECT short_id, slot0, attest_cert FROM pending_attestations').one()).toEqual({
+        short_id: reservation, slot0, attest_cert: cert,
+      });
       expect(st.storage.sql.exec('SELECT short_id, status FROM notes').one()).toMatchObject({
         short_id: '9c2f0a1b',
         status: 'live',
       });
-      expect(st.storage.sql.exec('SELECT revoked_at FROM tills').one().revoked_at).toBeTypeOf('number');
+      expect(st.storage.sql.exec('SELECT revoked_at, slot_key_writer FROM tills').one()).toMatchObject({
+        revoked_at: expect.any(Number), slot_key_writer: 0,
+      });
+      expect(st.storage.sql.exec('SELECT federation_id, tbs_pks FROM federation_keys').one()).toMatchObject({
+        federation_id: FED, tbs_pks: JSON.stringify(TBS_PKS),
+      });
       expect(() => restoreSnapshot(st.storage, snap)).toThrow('empty');
     });
+    // Format 3 already carried holds, before repeated-restore eligibility was exported.
+    const format3 = {...structuredClone(snap), snapshot_version: 3};
+    for (const till of format3.tables.tills!) delete till.restore_receipts;
+    const oldComplete = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+    await runInDurableObject(oldComplete, (_, st) => {
+      st.storage.sql.exec('DELETE FROM operators');
+      st.storage.sql.exec('DELETE FROM operator_setup_commands');
+      restoreSnapshot(st.storage, format3);
+      expect(st.storage.sql.exec('SELECT id FROM restore_quarantine').toArray()).toEqual([]);
+    });
+    for (const schema_version of [15, 16, 17]) {
+      const prior = {...structuredClone(snap), snapshot_version: schema_version === 17 ? 2 : 1, schema_version};
+      for (const t of prior.tables.tills!) delete t.restore_receipts;
+      delete prior.tables.strandings;
+      delete prior.tables.restore_quarantine;
+      if (schema_version < 17) {
+        delete prior.tables.pending_attestations;
+        for (const row of prior.tables.tills!) delete row.slot_key_writer;
+      }
+      if (schema_version === 15) {
+        for (const row of prior.tables.cards!) {
+          delete row.holder_reserved;
+          delete row.holder_challenge;
+        }
+      }
+      if (schema_version === 15) {
+        const complete = {...structuredClone(prior), snapshot_version: 5};
+        for (const row of complete.tables.tills!) row.restore_receipts = 1;
+        const target = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+        await runInDurableObject(target, (_, st) => {
+          st.storage.sql.exec('DELETE FROM operators');
+          st.storage.sql.exec('DELETE FROM operator_setup_commands');
+          expect(() => restoreSnapshot(st.storage, complete)).toThrow('incomplete snapshot');
+          complete.tables.strandings = [{short_id:'9c2f0a1b',slot:2,txid:txid(9),kind:'spent',first_seen:1,till_id:till.till_id}];
+          restoreSnapshot(st.storage, complete);
+          expect(st.storage.sql.exec('SELECT * FROM strandings').toArray()).toEqual(complete.tables.strandings);
+          expect(st.storage.sql.exec('SELECT * FROM restore_quarantine').toArray()).toEqual([]);
+          expect(st.storage.sql.exec('SELECT token_hash FROM tills').one().token_hash).toBe('disabled:restored:' + till.till_id);
+        });
+      }
+      const previous = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+      await runInDurableObject(previous, (_, st) => {
+        st.storage.sql.exec('DELETE FROM operators');
+        st.storage.sql.exec('DELETE FROM operator_setup_commands');
+        restoreSnapshot(st.storage, prior);
+        expect(st.storage.sql.exec('SELECT slot_key_writer FROM tills').one()).toEqual({slot_key_writer: 0});
+        expect(st.storage.sql.exec('SELECT federation_id FROM federation_keys').one()).toEqual({federation_id: FED});
+        expect(st.storage.sql.exec('SELECT holder_reserved, holder_challenge FROM cards').one()).toEqual({
+          holder_reserved: 0, holder_challenge: null,
+        });
+        expect(st.storage.sql.exec('SELECT source_schema, source_created_at FROM restore_quarantine').one()).toEqual({
+          source_schema: schema_version, source_created_at: prior.created_at,
+        });
+      });
+      const archivedAgain = await runInDurableObject(previous, (_, st) => snapshot(st.storage, Date.now()));
+      const second = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+      await runInDurableObject(second, (_, st) => {
+        st.storage.sql.exec('DELETE FROM operators');
+        st.storage.sql.exec('DELETE FROM operator_setup_commands');
+        restoreSnapshot(st.storage, archivedAgain);
+      });
+      for (const registry of [previous, second]) {
+        for (const [method, path] of [['GET', '/health'], ['GET', '/cards/9c2f0a1b/state'],
+                                     ['POST', '/cards/9c2f0a1b/stranded'], ['POST', '/auth/operator/session']] as const) {
+          const result = await registry.fetch('https://registry.internal' + path, {method});
+          expect(result.status).toBe(503);
+          expect(await result.text()).toContain('omitted offline slot holds');
+        }
+      }
+    }
     for (const old of [token, till.token]) {
       expect(
         (
@@ -2832,4 +3139,106 @@ it('expires unclaimed grants, supports lost replies and revokes a reader on rota
     g.code_hash = await sha256Hex('E'.repeat(43));
     expect((await call('exports')).status).toBe(403);
   });
+});
+
+describe('holder PIN activation', () => {
+  it('requires separate empty and verified chip proofs and safely resumes a lost reply', async () => {
+    const op = await signIn(), till = (await newTill(op)).token;
+    const batch = await (await post('/registry/batches', op, {
+      federation_id:FED, count:1, pin_policy:'holder', load_sha256:SHA,
+    })).json() as {batch:{batch_id:number}};
+    const id = 'aabbccdd';
+    const row = card({short_id:id, batch_id:batch.batch.batch_id, pin_policy:'holder', pin_set:false});
+    expect((await post('/registry/cards', op, {...row, pin_set:true})).status).toBe(400);
+    expect((await post('/registry/cards', op, row)).status).toBe(200);
+    const sk = p256.utils.randomSecretKey();
+    const slot = row.slot_pubkeys[0]!;
+    const pub = toHex(p256.getPublicKey(sk, true));
+    expect((await post('/registry/cards/' + id + '/attestation', op, {attest_pub:toHex(p256.getPublicKey(sk,false))})).status).toBe(200);
+    const base = '/cards/' + id, path = base + '/holder-pin/';
+    const ident = {card_identity:slot + '/' + pub};
+    expect((await get(base + '/slots', null)).status).toBe(200);
+    expect(await (await get(base + '/slots', null)).json()).toMatchObject({holder_pin_required:true,free:[]});
+    expect((await post(base + '/load', null, {})).status).toBe(409);
+    expect((await post(path + 'begin', op, ident)).status).toBe(403);
+    expect((await post(path + 'begin', till, {card_identity:slot})).status).toBe(409);
+    const started = await (await post(path+'begin', till, ident)).json() as {challenge:string; reserved:boolean};
+    expect(started.reserved).toBe(false);
+    const {challenge} = started;
+    const certKey = await (await get('/registry/cert-key', null)).json() as {key:string};
+    const registryKey = p256.Point.fromBytes(fromHex(certKey.key)).toBytes(true);
+    const proof = (domain:string, key = registryKey) => toHex(p256.sign(new Uint8Array([...new TextEncoder().encode(domain), ...fromHex(challenge), ...fromHex(slot), ...key]), sk, {format:'der'}));
+    const claim = {...ident, challenge};
+    const empty = {...claim,proof:proof('fedimintcard/pn0')};
+    const set = {...claim,proof:proof('fedimintcard/pn1')};
+    expect((await post(path+'reserve', till, {...claim,proof:proof('fedimintcard/at1')})).status).toBe(409);
+    expect((await post(path+'reserve', till, {...claim,proof:proof('fedimintcard/pn0', p256.getPublicKey(sk, true))})).status).toBe(409);
+    expect((await post(path+'finish', till, set)).status).toBe(409);
+    expect((await post(path+'reserve', till, empty)).status).toBe(200);
+    expect(await (await post(path+'begin', till, ident)).json()).toMatchObject({challenge,reserved:true});
+    expect((await post(path+'finish', till, empty)).status).toBe(409);
+    expect((await post(path+'finish', till, set)).status).toBe(200);
+    expect((await post(path+'finish', till, set)).status).toBe(200);
+    expect((await post(path+'begin', till, ident)).status).toBe(409);
+    expect((await post('/registry/cards', op, row)).status).toBe(200);
+    expect(await (await get(base+'/slots', null)).json()).toMatchObject({holder_pin_required:false});
+  });
+});
+
+it('rebuilds normal operator and reader access after a restore while retaining the two pinned mint schemes', async () => {
+  const token = await signIn();
+  const oldTill = await newTill(token);
+  const mint2 = {federation_id: 'd'.repeat(64), mint_version: 'v2', tbs_pks: TBS_PKS};
+  expect((await post('/registry/federation-keys', token, mint2)).status).toBe(200);
+  const shortId = '4ee40001';
+  const chip = 'cplc-v1:' + '7'.repeat(24);
+  const keys = slots(shortId, 32);
+  const batchId = await newBatch(token);
+  const originalEscrow = await (await post('/registry/manager-keys', token, {chip})).json();
+  expect((await post('/registry/cards', token, card({batch_id: batchId, short_id: shortId, chip,
+    slot_count: 32, slot_pubkeys: keys.slice(0, 8)}))).status).toBe(200);
+  const exported = await stub().fetch('https://registry.internal/internal/backup', {method: 'POST'});
+  expect(exported.status).toBe(200);
+  const {key: objectKey} = (await exported.json()) as {key: string};
+  const snap = await decrypt(await (await env.BACKUPS!.get(objectKey))!.text(), BACKUP_IDENTITY);
+  const restored = env.REGISTRY.get(env.REGISTRY.newUniqueId());
+  const {restoreSnapshot} = await import('../scripts/restore-snapshot');
+  const restoredCall = (method: string, path: string, credential?: string, body?: unknown) =>
+    restored.fetch('https://registry.internal' + path, {
+      method,
+      headers: {'Content-Type': 'application/json', ...(credential ? {Authorization: 'Bearer ' + credential} : {})},
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  await runInDurableObject(restored, (_, st) => {
+    st.storage.sql.exec('DELETE FROM operators');
+    st.storage.sql.exec('DELETE FROM operator_setup_commands');
+    restoreSnapshot(st.storage, snap);
+  });
+  for (const credential of [token, oldTill.token]) expect((await restoredCall('GET', '/tills', credential)).status).toBe(401);
+  const password = 'new local qualification passphrase';
+  await runInDurableObject(restored, (_, st) => applySetup(st.storage, JSON.stringify({
+    action: 'recover', nonce: 'qualification-restored-operator-1', name: 'operator', password,
+  }), Date.now()));
+  const session = await restoredCall('POST', '/auth/operator/session', undefined, {name: 'operator', password});
+  expect(session.status).toBe(200);
+  const op = ((await session.json()) as {token: string}).token;
+  const old = await (await restoredCall('GET', '/tills', op)).json() as {tills: {slot_key_writer: boolean; revoked_at: number}[]};
+  expect(old.tills).toHaveLength(1);
+  expect(old.tills[0]).toMatchObject({slot_key_writer: false, revoked_at: expect.any(Number)});
+  expect(await (await restoredCall('POST', '/registry/manager-keys', op, {chip, short_id: shortId})).json()).toEqual(originalEscrow);
+  const registered = await restoredCall('POST', '/tills', op, {name: 'replacement bench reader'});
+  expect(registered.status).toBe(200);
+  const reader = ((await registered.json()) as {till_id: number; token: string});
+  for (const [path, body] of [
+    ['/federations', {federation_id: FED, tbs_pks: TBS_PKS}],
+    ['/federations/mintv2', mint2],
+  ] as const) expect((await restoredCall('POST', path, reader.token, body)).status).toBe(200);
+  const write = (slot: number) => restoredCall('POST', `/cards/${shortId}/slots/${slot}/key`, reader.token, {pubkey: keys[slot]});
+  expect((await write(8)).status).toBe(403);
+  const grant = (enabled: boolean) => restoredCall('PUT', `/tills/${reader.till_id}/slot-key-access`, op, {enabled});
+  expect((await grant(true)).status).toBe(200);
+  expect((await write(8)).status).toBe(200);
+  expect((await grant(false)).status).toBe(200);
+  expect((await write(8)).status).toBe(200);
+  expect((await write(9)).status).toBe(403);
 });

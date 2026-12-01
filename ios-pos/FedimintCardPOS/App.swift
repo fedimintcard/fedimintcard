@@ -26,7 +26,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
     @State private var showSettings = false
 
-    private var pinShowing: Bool { if case .enteringPin = pos.state { return true }; return false }
+    private var pinShowing: Bool { pos.state.isPINEntry }
 
     var body: some View {
         ZStack {
@@ -48,6 +48,8 @@ struct RootView: View {
         switch pos.state {
         case .waitingForCard(let price, _, _): return ("\(formatSats(price)) sats", "Hold the card to the top of the phone", true, false)
         case .signing(let price, _, _, _): return ("\(formatSats(price)) sats", "Paying… keep the card on the phone", false, true)
+        case .holderWaiting: return ("Save PIN", "Hold the same card against the phone", true, false)
+        case .holderWriting: return ("Save PIN", "Saving your PIN… keep the card still", false, true)
         case .balanceWaiting: return ("Card balance", "Hold the card to the top of the phone", true, false)
         case .balanceReading: return ("Card balance", "Reading… keep the card on the phone", true, true)
         case .topUpWaitingForCard(let t): return ("\(formatSats(t.amountMsat)) sats", "Hold the card to load \(formatSats(t.amountMsat)) sats", true, false)
@@ -66,6 +68,13 @@ struct RootView: View {
 
     @ViewBuilder private var other: some View {
         switch pos.state {
+        case .holderWaiting, .holderWriting: EmptyView()
+        case .holderEntry(let step, let mismatch): HolderPINScreen(step: step, mismatch: mismatch)
+        case .holderFinished(let message):
+            VStack(spacing: 20) {
+                Text(message).font(Fig.medium(22)).foregroundStyle(Palette.ink).multilineTextAlignment(.center)
+                Button("Done") { pos.send(.donePressed) }.buttonStyle(GoldButtonStyle())
+            }
         case .entering: AmountScreen(openSettings: { showSettings = true })
         case .enteringPin(let price, _, let wrong, let left, _): PinScreen(priceMsat: price, wrongPin: wrong, wrongTries: left)
         case .waitingForCard, .signing, .balanceWaiting, .balanceReading, .topUpWaitingForCard, .topUpLoading: EmptyView()

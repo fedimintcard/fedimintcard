@@ -179,6 +179,7 @@ function freshState(): CardAppletState {
 }
 
 export class FakeCard {
+  appletMinor = 1;
   readonly log: Bytes[] = [];
   failedAuths = 0;
   abandonedHandshakes = 0;
@@ -356,7 +357,7 @@ export class FakeCard {
     const inst = this.instances.get(target)!;
     if (inst.module === CARD_MODULE) {
       // FedimintCardApplet: selectingApplet() sends VERSION_MAJOR, VERSION_MINOR and nothing else
-      return sw(0x9000, [0x04, 0x00]);
+      return sw(0x9000, [0x04, this.appletMinor]);
     }
     // the opener: an Applet with no process(), so the toolkit answers 9000 with no data
     return sw(0x9000);

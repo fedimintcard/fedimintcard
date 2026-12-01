@@ -2,9 +2,11 @@
 
 Card 4.0 supports customer-funded top-ups from an empty till.
 
-The holder pays one Lightning invoice from their own wallet. The till receives the payment through its federation's Lightning or Lightning v2 gateway, then loads the agreed credit onto the card. Loading adds value and requires no card PIN. Use a POS build that can show the credit, fee and invoice total separately. [POS downloads and installation](../README.md#install-the-till-and-pos)
+The holder pays one Lightning invoice from their own wallet. The till receives the payment through its federation's Lightning or Lightning v2 gateway, then loads the agreed credit onto the card. An issued 4.0 card already has a PIN. A newly issued 4.1 card needs its holder to choose one before the first invoice. Use a POS build that can show the credit, fee and invoice total separately. [POS downloads and installation](../README.md#install-the-till-and-pos)
 
 ## Flow
+
+For a new 4.1 card, tap **Check balance**, then **Choose card PIN**. This balance screen stays open until the holder acts. The holder enters a PIN with four to eight digits, confirms it and taps the same card. Keep the card on the reader until POS confirms. If the tap is interrupted, check the balance again before requesting an invoice. A card reported as already claimed on its first activation should go back to the issuer. After a successful activation, future top-ups start at the amount screen.
 
 1. The POS reads the card's balance. The balance screen has two buttons: **Charge card** (the
    amount keypad, then the charge) and **Top up card**.

@@ -104,6 +104,7 @@ export interface CardOps {
    * hex chars (uncompressed P-256, starting 04). Public.
    */
   registryCertKey(): Promise<string>;
+  prepareIssuance?(chip: string, slot0: string): Promise<void>;
   /**
    * `GET /v1/chain/tip`: the latest Bitcoin block header, 160 lower-case hex
    * chars, checked to hash to the tip the registry names. Public.

@@ -243,8 +243,8 @@ export const MIGRATIONS: readonly string[] = [
   // v11: a certificate asked for in the install tap, before the Setup app has
   // registered the card (it registers after the tap). Held by short id until
   // POST /registry/cards stores a card whose slot 0 is the same key, then moved
-  // onto the card row. Not in the backup: like a claim, it is useless after a
-  // restore, and the app asks again.
+  // onto the card row. Snapshot v2 retains this reservation because the
+  // certificate may already have been written to the card before registration.
   `
   CREATE TABLE pending_attestations (
     short_id    TEXT    PRIMARY KEY,
@@ -271,8 +271,8 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // v13 (docs/OFFLINE-PROTOCOL.md § 7): strandings, the slots a till found SPENT or CHANGE on a
   // card for a transaction the registry never saw (a wiped phone's sale), held from `first_seen`
-  // until the grace ends and a release is signed. Not in the backup: a restore only restarts the
-  // grace, and the gate on a late report rests on `releases`, which is. `notes.status` keeps its
+  // until the grace ends and a release is signed. Backup format 3 preserves the original holds.
+  // `notes.status` keeps its
   // CHECK: a held note stays live, so a till that does not know holds still parses the state.
   `
   CREATE TABLE strandings (
@@ -293,7 +293,28 @@ export const MIGRATIONS: readonly string[] = [
   // Existing federation keys use the v1 note signature scheme.
   `ALTER TABLE federation_keys ADD COLUMN mint_version TEXT NOT NULL DEFAULT 'v1'
     CHECK (mint_version IN ('v1', 'v2'));`,
+  `ALTER TABLE cards ADD COLUMN holder_challenge TEXT;
+   ALTER TABLE cards ADD COLUMN holder_reserved INTEGER NOT NULL DEFAULT 0;`,
+  // v17: read-only slot access for tills until their operator authorizes a reader.
+  `ALTER TABLE tills ADD COLUMN slot_key_writer INTEGER NOT NULL DEFAULT 0 CHECK (slot_key_writer IN (0, 1));
+   CREATE INDEX cards_active_chip ON cards(chip) WHERE reset_at IS NULL AND replaced_by IS NULL;`,
+  // An imported legacy archive cannot establish which offline slots were held.
+  // An older importer left a revoked credential sentinel. Carry that evidence
+  // into the upgrade even if an operator has already issued new credentials.
+  `CREATE TABLE restore_quarantine (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     source_schema INTEGER CHECK (source_schema IN (15, 16, 17)),
+     source_created_at INTEGER CHECK (source_created_at > 0),
+     CHECK ((source_schema IS NULL) = (source_created_at IS NULL))
+   );
+   INSERT INTO restore_quarantine (id)
+     SELECT 1 WHERE EXISTS (SELECT 1 FROM tills WHERE token_hash LIKE 'disabled:%')
+                 OR EXISTS (SELECT 1 FROM operators WHERE password_hash = 'disabled');`,
 ];
+
+export function restoreQuarantined(sql: SqlStorage): boolean {
+  return sql.exec('SELECT id FROM restore_quarantine LIMIT 1').toArray().length > 0;
+}
 
 /** Runs every migration not yet applied, each with its version bump. */
 export function migrate(storage: DurableObjectStorage): void {

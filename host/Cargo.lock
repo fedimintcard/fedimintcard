@@ -2522,6 +2522,7 @@ dependencies = [
  "lightning-invoice",
  "p256",
  "qrcode",
+ "percent-encoding",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
@@ -2532,6 +2533,7 @@ dependencies = [
  "tower 0.5.2",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

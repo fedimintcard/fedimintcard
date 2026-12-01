@@ -220,6 +220,14 @@ pub fn slot_count(card: &mut dyn Card) -> Result<u8> {
     Ok(SLOTS)
 }
 
+/// Refuse funding or spending before a 4.1 holder establishes a PIN.
+pub fn require_holder_pin(card: &mut dyn Card) -> Result<()> {
+    if card.applet_version()? == AppletVersion::V4_1 && !card.get_state()?.pin_set {
+        return Err(StatusWord(SW_NO_PIN_SET).into());
+    }
+    Ok(())
+}
+
 /// The PIN the fixtures and tests provision on a card they own.
 pub const TEST_PIN: &[u8] = b"1234";
 
@@ -328,6 +336,9 @@ pub fn change_pin_sealed(card: &mut dyn Card, trust: &TrustedCard, old: &[u8], n
 /// no VERIFY_PIN follows it. A card that already holds a different PIN answers `63 CX` and counts
 /// a wrong try, so only call it on a card whose PIN you own.
 pub fn open_pin_session_held(card: &mut dyn Card, trust: &TrustedCard, pin: &[u8], progress: &mut dyn FnMut(u16)) -> Result<()> {
+    if card.applet_version()? == AppletVersion::V4_1 {
+        return Err(anyhow::anyhow!("the holder must enter the PIN for a 4.1 card"));
+    }
     match verify_pin_held(card, trust, pin, progress) {
         // Already verified: the session is open.
         Ok(()) => Ok(()),
@@ -337,6 +348,12 @@ pub fn open_pin_session_held(card: &mut dyn Card, trust: &TrustedCard, pin: &[u8
 }
 
 pub trait Card {
+    /// A locally controlled reader may register a previously unknown slot key. Remote bridges
+    /// cannot certify this mapping with the 4.0 applet.
+    fn trusted_slot_keys(&self) -> bool {
+        false
+    }
+
     /// Generate a key in `slot`. Fails with `6985` if the slot is already used.
     fn gen_key(&mut self, slot: u8) -> Result<XOnlyPublicKey>;
     /// Wipe `slot` and generate a fresh key in it (GEN_KEY with P2 = 1). Works on a used or an
@@ -507,9 +524,13 @@ pub trait Card {
     }
 }
 
-/// The version a GET_STATE answer shows: 65 bytes is 4.0, anything shorter 3.0.
+/// A 65-byte GET_STATE is 4.x. Bit 2 of its capability byte identifies the 4.1 holder-PIN commands.
 fn state_version(answer: &[u8]) -> AppletVersion {
-    if answer.len() == v3::GET_STATE_LEN { AppletVersion::V4_0 } else { AppletVersion::V3_0 }
+    match answer.len() {
+        v3::GET_STATE_LEN if answer[64] & 4 != 0 => AppletVersion::V4_1,
+        v3::GET_STATE_LEN => AppletVersion::V4_0,
+        _ => AppletVersion::V3_0,
+    }
 }
 
 /// A 3.0 command: the applet's CLA, `ins`, P1 = `p1`, P2 = 0, the data with its Lc when there is
@@ -529,6 +550,12 @@ pub fn v3_apdu(ins: u8, p1: u8, data: &[u8]) -> Vec<u8> {
 /// auto-select, a relay that re-selects), or that goes on across a card being swapped, leaves a
 /// [`CardClient`]'s SELECT state stale: call [`CardClient::select`] again after any of these.
 pub trait Transport {
+    /// A locally controlled reader may register a previously unknown slot key. Remote bridges
+    /// cannot certify this mapping with the 4.0 applet.
+    fn trusted_slot_keys(&self) -> bool {
+        false
+    }
+
     fn transmit(&mut self, apdu: &[u8]) -> Result<Vec<u8>>;
 }
 
@@ -627,6 +654,10 @@ impl<T: Transport> CardClient<T> {
 }
 
 impl<T: Transport> Card for CardClient<T> {
+    fn trusted_slot_keys(&self) -> bool {
+        self.transport.trusted_slot_keys()
+    }
+
     fn gen_key(&mut self, slot: u8) -> Result<XOnlyPublicKey> {
         self.pubkey_cmd(INS_GEN_KEY, slot, 0x00)
     }
@@ -802,7 +833,16 @@ impl SoftCard {
         Self { slots: vec![None; n as usize], tries_left: 3, installed: true, v3: vec![V3Slot::empty(); n as usize], ..Default::default() }
     }
 
-    /// An applet 4.0 card: 32 slots and the 4.0 rules.
+    /// An empty applet 4.1 card whose holder chooses the first PIN.
+    pub fn v4_1() -> Self {
+        Self { version: AppletVersion::V4_1, ..Self::with_slots(SLOTS) }
+    }
+
+    fn holder_setup_closed(&self) -> bool {
+        self.version == AppletVersion::V4_1 && self.registry_key.is_some() && !self.cert.is_empty()
+    }
+
+    /// An applet 4.0 card: 32 slots and the original PIN rules.
     pub fn v4() -> Self {
         Self { version: AppletVersion::V4_0, ..Self::with_slots(SLOTS) }
     }
@@ -1120,7 +1160,11 @@ impl SoftCard {
         if !self.anchored {
             return Err(StatusWord(v3::SW_NOT_ANCHORED).into());
         }
-        if self.registry_key.is_none() || self.holds_value() || self.nonce.is_none() {
+        if self.registry_key.is_none()
+            || (self.version == AppletVersion::V4_1 && self.cert.is_empty())
+            || self.holds_value()
+            || self.nonce.is_none()
+        {
             return Err(StatusWord(SW_CONDITIONS_NOT_SATISFIED).into());
         }
         let got = received(apdu).to_vec();
@@ -1240,6 +1284,9 @@ impl SoftCard {
                 // The applet's order: length, the slot's state, the registry key, the amount, then
                 // the signature; nothing is written before the signature verifies.
                 let s = slot()?;
+                if self.version == AppletVersion::V4_1 && self.pin_not_set() {
+                    return Err(StatusWord(SW_NO_PIN_SET).into());
+                }
                 let sig_len = body.len().wrapping_sub(v3::NOTE_LEN);
                 if body.len() < v3::NOTE_LEN || !(v3::NOTE_SIG_MIN..=v3::NOTE_SIG_MAX).contains(&sig_len) {
                     return Err(StatusWord(v3::SW_WRONG_LENGTH).into());
@@ -1301,13 +1348,13 @@ impl SoftCard {
                 out.extend_from_slice(&self.owed.to_be_bytes());
                 out.push(u8::from(self.anchored));
                 // The signer: neither the chip's RSA path nor a nonce key in RAM.
-                out.push(0);
+                out.push(if self.version == AppletVersion::V4_1 { 4 } else { 0 });
                 Ok(out)
             }
             v3::INS_SET_CHANGE => {
                 let s = slot()?;
                 // After SET_PIN, change needs this selection's PIN (its one sender holds a session).
-                if !self.pin_not_set() && !self.pin_given() {
+                if (self.version == AppletVersion::V4_1 || !self.pin_not_set()) && !self.pin_given() {
                     return Err(StatusWord(SW_PIN_REQUIRED).into());
                 }
                 len_is(8 + v3::OPEN_LEN)?;
@@ -1326,7 +1373,7 @@ impl SoftCard {
             }
             v3::INS_SET_LIMIT => {
                 len_is(8)?;
-                if !self.pin_not_set() {
+                if !self.pin_not_set() || self.holder_setup_closed() {
                     return Err(refuse());
                 }
                 self.clock.limit = u64::from_be_bytes(body.try_into().expect("8"));
@@ -1367,7 +1414,24 @@ impl SoftCard {
                 }
                 Ok(self.cert.clone())
             }
-            v3::INS_ATTEST => {
+            v3::INS_GET_REGISTRY_KEY if self.version == AppletVersion::V4_1 => {
+                len_is(0)?;
+                Ok(self.registry_key.as_ref().ok_or(StatusWord(v3::SW_RECORD_NOT_FOUND))?.to_encoded_point(true).as_bytes().to_vec())
+            }
+            v3::INS_HOLDER_PIN_PROOF if self.version != AppletVersion::V4_1 => Err(StatusWord(SW_INS_NOT_SUPPORTED).into()),
+            v3::INS_ATTEST | v3::INS_HOLDER_PIN_PROOF => {
+                let holder = ins == v3::INS_HOLDER_PIN_PROOF;
+                if holder {
+                    if apdu[2] > 1 || apdu[3] != 0 {
+                        return Err(StatusWord(SW_WRONG_P1P2).into());
+                    }
+                    if !self.holder_setup_closed() || (apdu[2] == 0 && (!self.pin_not_set() || self.holds_value())) {
+                        return Err(refuse());
+                    }
+                    if apdu[2] == 1 {
+                        self.require_pin_session()?;
+                    }
+                }
                 len_is(32)?;
                 let (Some(key), false, Some(Some(kp))) = (&self.attest, self.cert.is_empty(), self.slots.first()) else {
                     return Err(refuse());
@@ -1377,13 +1441,17 @@ impl SoftCard {
                 }
                 use p256::ecdsa::signature::Signer as _;
                 let challenge: [u8; 32] = body.try_into().expect("32");
-                let msg = v3::attest_message(&challenge, &kp.x_only_public_key().0.serialize());
+                let mut msg = v3::attest_message(&challenge, &kp.x_only_public_key().0.serialize());
+                if holder {
+                    msg[13..16].copy_from_slice(if apdu[2] == 0 { b"pn0" } else { b"pn1" });
+                    msg.extend_from_slice(self.registry_key.as_ref().ok_or_else(refuse)?.to_encoded_point(true).as_bytes());
+                }
                 let sig: p256::ecdsa::Signature = key.sign(&msg);
                 Ok(sig.to_der().as_bytes().to_vec())
             }
             v3::INS_SET_REGISTRY_KEY => {
                 len_is(65)?;
-                if !self.pin_not_set() {
+                if !self.pin_not_set() || self.holder_setup_closed() {
                     return Err(refuse());
                 }
                 if body[0] != 0x04 {
@@ -1465,6 +1533,10 @@ impl SoftCard {
 }
 
 impl Card for SoftCard {
+    fn trusted_slot_keys(&self) -> bool {
+        true
+    }
+
     fn gen_key(&mut self, slot: u8) -> Result<XOnlyPublicKey> {
         self.require_installed()?;
         self.not_an_asking();
@@ -1481,7 +1553,7 @@ impl Card for SoftCard {
         self.require_installed()?;
         self.not_an_asking();
         let occupied = self.slot(slot)?.is_some();
-        if slot == 0 && !self.cert.is_empty() {
+        if (slot == 0 && !self.cert.is_empty()) || (self.holder_setup_closed() && self.pin_not_set()) {
             // As the applet: slot 0's key is the one the certificate names, and a certificate is
             // taken only once, so the re-key form refuses slot 0 after SET_CERT, before anything
             // is written.

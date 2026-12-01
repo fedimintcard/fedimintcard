@@ -1,5 +1,7 @@
 # Paying an invoice with a card (for app developers)
 
+With a 4.1 POS and till, the holder can change an existing PIN from the balance screen. Enter the current PIN, choose the new PIN, confirm it and tap the same card. This works for issued 4.0 cards too. An empty 4.1 card first needs holder activation at top-up. [First top-up](TOPUP.md)
+
 Status: built 2026-11-12 (`POST /v1/pay` and its refund). The route reference, with every error
 code, is `docs/TILL-API.md` § POST /v1/pay; this page is how an app uses it.
 
@@ -26,6 +28,18 @@ hand.
   till's APDUs). The pay token always needs the link.
 - **The holder's PIN** when the till is on a registry (`pin_required` otherwise). The app sends it
   in the body; the till never logs, stores or echoes it.
+
+## Payment credentials in the private 4.1 candidate
+
+Before creating a payment, generate 32 random bytes with the platform cryptographic random generator.
+Store them in the platform secret store alongside the payment’s unique `client_ref` before the first
+request. Encode the bytes as 64 hexadecimal characters and send them in `X-Payment-Key` alongside
+the existing bearer token. Reuse the same key for that payment’s retries, scoped status requests
+and refunds, including after the app restarts. Generate a fresh key for each new payment.
+Keep the key out of URLs, receipts, analytics and logs.
+
+For a refund, present the original card. The till checks that the authenticated card matches the
+recorded payer before loading value. If the original POS credential is lost, the merchant can request review through the separately authenticated admin route `POST /admin/pays/{pay_id}/refund`. The till must be able to verify the original sale and recipient. If the available records cannot establish entitlement, the refund stays owed for investigation.
 
 ## The flow
 

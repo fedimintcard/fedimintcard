@@ -50,6 +50,7 @@ class NoteSignatureVectorsTest {
             CardTestSupport c = new CardTestSupport();
             assertSw(0x9000, c.tx(SET_REGISTRY_KEY, 0, Bip340.hex(pk.group(1))));
             assertSw(0x9000, c.tx(GEN_KEY, 5, null));
+            c.setPin(DEFAULT_PIN);
             byte[] w = new byte[65];
             w[0] = 0x04;
             System.arraycopy(x, 0, w, 1, 32);

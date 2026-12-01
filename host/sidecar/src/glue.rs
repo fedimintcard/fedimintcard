@@ -285,6 +285,8 @@ pub enum CrashPoint {
     BeforeSubmit,
     /// After the federation accepted the transaction, before anything is collected.
     AfterSubmit,
+    /// After the merchant outputs are collected and saved, before the sale receipt is promoted.
+    AfterCollection,
     /// On ops: `submitted` gets no answer and is never posted.
     SubmittedUnreachable,
     /// On ops: `submitted` is posted and taken, but its answer is lost.
@@ -394,6 +396,21 @@ impl CardWallet {
         on_card(|| fedimint_card_host_card::trust_card(card, &key))
     }
 
+    /// Verify a fresh challenge under the complete identity this job attached, or the
+    /// full slot-zero key recorded during local provisioning when operating without Ops.
+    fn verify_operation(&mut self, operation: &[u8]) -> Result<fedimint_card_host_card::TrustedCard> {
+        let trust = self.trusted_card()?;
+        if let Some(expected) = self.ops.as_ref().and_then(|link| link.attached_identity.as_deref()) {
+            ensure!(expected == trust.identity(), "certified card differs from the attached registry identity");
+        } else if let Some(expected) = self.store.state.slot_pubkey(0) {
+            ensure!(expected == trust.slot0().to_string(), "certified card differs from the local wallet identity");
+        }
+        // Offline acceptance has no registry attachment or local card file. Its own signed
+        // certificate and challenge identify the card for that flow.
+        on_card(|| trust.prove_presence(self.card.as_mut(), operation))?;
+        Ok(trust)
+    }
+
     pub fn verify_pin_session(&mut self) -> Result<()> {
         // VERIFY_PIN with the card's wait served (applet 4.0): the same command resent while the
         // card answers `6A98`; a card taken away during the wait is `pin_wait`.
@@ -406,9 +423,8 @@ impl CardWallet {
         // A card whose SELECT answers older than 4.0 gets the old-card refusal (409 `old_card`)
         // and no PIN command.
         self.require_current_card()?;
-        let trust = self.trusted_card()?;
-        let card = self.card.as_mut();
-        on_card(|| open_pin(card, &trust, &pin, Some(&holding)))?;
+        let trust = self.verify_operation(b"till-pin-session")?;
+        on_card(|| open_pin(self.card.as_mut(), &trust, &pin, Some(&holding)))?;
         self.card_dead_change();
         Ok(())
     }
@@ -442,6 +458,7 @@ impl CardWallet {
     /// live or pending note, or any unresolved transaction, since that would destroy the keys
     /// those notes depend on.
     pub fn card_setup(&mut self, fresh: bool) -> Result<Vec<(u8, XOnlyPublicKey)>> {
+        ensure!(self.card.trusted_slot_keys(), "use the till’s local reader to register or renew slot keys on a 4.0 card");
         self.recover_overwrites()?;
         if fresh {
             ensure!(
@@ -538,6 +555,7 @@ impl CardWallet {
     }
 
     fn resolve_overwrite(&mut self, p: &PendingOverwrite) -> Result<()> {
+        ensure!(self.card.trusted_slot_keys(), "use the till’s local reader to register or renew slot keys on a 4.0 card");
         let slot = p.slot;
         let now = match on_card(|| self.card.get_pub(slot)) {
             Ok(pk) => Some(pk),
@@ -563,6 +581,7 @@ impl CardWallet {
     /// Replace the key in `slot` (GEN_KEY with P2 = 1). Refuses unless every note on the slot's
     /// current key is spent or dead. Follows the contract of `Card::gen_key_overwrite`.
     pub fn overwrite_slot(&mut self, slot: u8) -> Result<XOnlyPublicKey> {
+        ensure!(self.card.trusted_slot_keys(), "use the till’s local reader to register or renew slot keys on a 4.0 card");
         ensure!(
             self.store.state.overwritable_slots().contains(&slot),
             "slot {slot} still carries live or pending notes, or has no spent note to retire"
@@ -653,6 +672,46 @@ impl CardWallet {
         .context("asking the federation whether a note is spent timed out")?
     }
 
+    /// A repeat of an included transaction may be declined. Consult the federation for this
+    /// transaction and its actual mint inputs before recording a definitive rejection.
+    async fn included_after_rejection(&self, tx: &Transaction, recorded_inputs: &[String]) -> Result<bool> {
+        let id = tx.tx_hash();
+        let mut signed_inputs = Vec::with_capacity(tx.inputs.len());
+        for input in &tx.inputs {
+            let (_, nonce, _) = self
+                .wallet
+                .mint_version
+                .read_input(self.wallet.mint_id, input)
+                .context("charge contains an input outside the wallet mint")?;
+            signed_inputs.push(nonce);
+        }
+        let names: HashSet<_> = signed_inputs.iter().map(|n| nonce_hex(*n)).collect();
+        ensure!(
+            !signed_inputs.is_empty()
+                && names.len() == signed_inputs.len()
+                && recorded_inputs.len() == signed_inputs.len()
+                && names == recorded_inputs.iter().cloned().collect(),
+            "stored charge inputs do not match its transaction"
+        );
+        let deadline = tokio::time::Instant::now() + RECOVER_TIMEOUT;
+        if tokio::time::timeout(RECOVER_TIMEOUT / 2, self.wallet.client.api().await_transaction(id))
+            .await
+            .is_ok_and(|confirmed| confirmed == id)
+        {
+            return Ok(true);
+        }
+        tokio::time::timeout_at(deadline, async {
+            for nonce in signed_inputs {
+                if !self.is_spent(nonce).await? {
+                    return Ok(false);
+                }
+            }
+            bail!("no inclusion or unspent input established for charge {id}")
+        })
+        .await
+        .context("checking charge inputs timed out")?
+    }
+
     async fn submit(&self, tx: Transaction) -> Result<Result<TransactionId, TransactionError>> {
         let client = &self.wallet.client;
         let outcome = tokio::time::timeout(SUBMIT_TIMEOUT, client.api().submit_transaction(tx))
@@ -683,6 +742,10 @@ impl CardWallet {
     pub async fn topup_ref(&mut self, amounts: &[u64], client_ref: Option<&str>) -> Result<Vec<(u8, u64)>> {
         self.finish_issue_submission().await?;
         self.require_current_card()?;
+        on_card(|| fedimint_card_host_card::require_holder_pin(self.card.as_mut()))?;
+        ensure!(self.store.state.slot_pubkey(0).is_some(), "the local wallet has no registered card identity");
+        let operation = serde_json::to_vec(&("local-topup", client_ref, amounts, self.wallet.federation_id().to_string()))?;
+        self.verify_operation(&operation)?;
         self.recover_overwrites()?;
         let notes: Vec<u64> = amounts.iter().flat_map(|a| plan::binary(*a)).collect();
         ensure!(!notes.is_empty(), "nothing to top up");
@@ -715,7 +778,7 @@ impl CardWallet {
         }
         let mut outs = vec![];
         for (amount, slot) in notes.iter().zip(free) {
-            let pk = xonly(self.store.state.slot_pubkey(slot).expect("free implies cached"))?;
+            let pk = self.output_key(slot)?;
             let nonce = nonce_for(pk);
             let key = BlindingKey::random();
             let blinded = self.wallet.mint_version.blind(nonce, key);
@@ -876,10 +939,18 @@ impl CardWallet {
 
     /// Records of a transaction that never became money: its pending outputs die, the inputs
     /// (still live) are untouched.
-    fn abandon_group(&mut self, txid: &str) {
+    async fn abandon_group(&mut self, txid: &str, rejected_signed_hex: Option<&str>) -> Result<()> {
+        if let Some(bytes) = rejected_signed_hex {
+            let p = self.store.state.pending_txs.iter_mut().find(|p| p.txid == txid).context("missing charge submission")?;
+            ensure!(p.tx_hex.as_deref() == Some(bytes) && !p.accepted, "charge evidence changed before recording rejection");
+            if !p.federation_rejected {
+                p.federation_rejected = true;
+                self.store.save()?;
+            }
+        }
+        // Keep all local output secrets until the registry accepts this outcome.
+        self.ops_reject(txid, rejected_signed_hex).await?;
         self.abandoned.push(txid.to_owned());
-        // On ops: the charge is recorded rejected, so its change notes die there too.
-        self.ops_enqueue(OpsWrite::Outcome { txid: txid.to_owned(), accepted: false, change: vec![] });
         let inputs: Vec<String> = self.store.state.pending_txs.iter().filter(|p| p.txid == txid).flat_map(|p| p.inputs.clone()).collect();
         for n in self
             .store
@@ -893,6 +964,7 @@ impl CardWallet {
         }
         self.store.state.host_pending.retain(|h| h.group != txid);
         self.store.state.pending_txs.retain(|p| p.txid != txid);
+        Ok(())
     }
 
     /// The federation accepted `txid`: wait for the global confirmation and mark the card notes it
@@ -1012,6 +1084,9 @@ impl CardWallet {
                             if let (Some(record), Some(credit)) = (&self.on_wallet_credit, imp.wallet_credit_msat) {
                                 record(txid, imp.face.msats, credit)?;
                             }
+                            if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == txid) {
+                                p.received_msat = Some(imp.face.msats);
+                            }
                             if !imp.already {
                                 rec.till_received += imp.face.msats;
                                 rec.till_fee += imp.fee_msat;
@@ -1079,93 +1154,84 @@ impl CardWallet {
         Ok(rec)
     }
 
-    async fn resolve_tx(&mut self, mut ptx: PendingTx, timeout: Duration, rec: &mut Recovered) -> Result<()> {
+    async fn resolve_tx(&mut self, ptx: PendingTx, timeout: Duration, rec: &mut Recovered) -> Result<()> {
         let txid = ptx.txid.clone();
         let txid_parsed = parse_txid(&txid)?;
-        if !ptx.submitted && ptx.ops_unconfirmed {
-            // Signed bytes ops never answered for: post them again. A yes means send as normal; a
-            // definitive no (resolved meanwhile) means it never left this till; no answer waits.
-            if self.ops.is_none() {
+        if ptx.federation_rejected && !ptx.accepted {
+            let bytes = ptx.tx_hex.as_deref().context("verified rejection without its signed transaction")?;
+            self.abandon_group(&txid, Some(bytes)).await?;
+            self.store.save()?;
+            rec.abandoned += 1;
+            return Ok(());
+        }
+        if !ptx.submitted && ptx.quoted_signing.is_some() && ptx.tx_hex.is_none() {
+            // Only the holder may resume an unsigned approved quote.
+            return Ok(());
+        }
+        if !ptx.submitted && !ptx.accepted && !ptx.ops_unconfirmed {
+            // No permission was requested for these bytes and the transaction was never sent.
+            self.abandon_group(&txid, None).await?;
+            self.store.save()?;
+            rec.abandoned += 1;
+            return Ok(());
+        }
+        let mut confirmed = ptx.accepted;
+        if !confirmed {
+            let hex_tx = ptx.tx_hex.as_deref().context("submitted transaction without stored bytes")?;
+            let tx = Transaction::consensus_decode_hex(hex_tx, self.wallet.client.decoders())
+                .map_err(|e| anyhow!("decoding the stored transaction: {e}"))?;
+            ensure!(tx.tx_hash() == txid_parsed, "stored charge bytes do not match its transaction ID");
+            if ptx.ops_unconfirmed && self.ops.is_none() {
                 return Ok(());
             }
-            let hex_tx = ptx.tx_hex.clone().context("unconfirmed charge without stored bytes")?;
-            match self.ops_submitted(&txid, &hex_tx).await {
+            // Only resubmit after the registry has accepted these exact bytes for sending.
+            let rejection = match self.ops_submitted(&txid, hex_tx).await {
                 Ok(()) => {
-                    if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == txid) {
+                    if ptx.ops_unconfirmed {
+                        let p = self.store.state.pending_txs.iter_mut().find(|p| p.txid == txid).context("missing submitted charge")?;
                         p.submitted = true;
                         p.ops_unconfirmed = false;
+                        self.store.save()?;
                     }
-                    self.store.save()?;
-                    ptx.submitted = true;
+                    match tokio::time::timeout(timeout, self.submit(tx.clone())).await {
+                        Err(_) => return Ok(()),
+                        Ok(result) => match result? {
+                            Ok(id) => {
+                                ensure!(id == txid_parsed, "federation returned a different txid");
+                                false
+                            }
+                            Err(_) => {
+                                tracing::warn!("federation refused charge {txid}");
+                                true
+                            }
+                        },
+                    }
                 }
-                Err(e) if crate::ops::unanswered(&e) => return Ok(()),
-                Err(e) => {
-                    tracing::warn!("charge {txid} was not taken by ops ({e:#}); it was never sent: abandoning");
-                    self.abandon_group(&txid);
+                Err(e) if ptx.ops_unconfirmed && !crate::ops::unanswered(&e) => {
+                    // Permission was never confirmed. Only a conditional unsigned outcome can
+                    // abandon this intent. A signed or ambiguous record keeps its local claim.
+                    self.abandon_group(&txid, None).await?;
+                    self.store.save()?;
+                    rec.abandoned += 1;
+                    return Ok(());
+                }
+                Err(_) => false, // A previous submission may already have reached the federation.
+            };
+            if rejection {
+                if self.included_after_rejection(&tx, &ptx.inputs).await? {
+                    confirmed = true;
+                } else {
+                    self.abandon_group(&txid, Some(hex_tx)).await?;
                     self.store.save()?;
                     rec.abandoned += 1;
                     return Ok(());
                 }
             }
         }
-        if !ptx.submitted && ptx.quoted_signing.is_some() {
-            // Generic maintenance has neither the original card nor the holder's confirmation.
-            return Ok(());
-        }
-        if !ptx.submitted {
-            // Signed or not, it never left this machine.
-            self.abandon_group(&txid);
-            self.store.save()?;
-            rec.abandoned += 1;
-            return Ok(());
-        }
-        // Resubmit the stored bytes on every pass until the collection is complete: it is
-        // idempotent, and a federation that lost or never fully processed the first submission
-        // gets it again.
-        let hex_tx = ptx.tx_hex.as_deref().context("submitted transaction without stored bytes")?;
-        let tx = Transaction::consensus_decode_hex(hex_tx, self.wallet.client.decoders())
-            .map_err(|e| anyhow!("decoding the stored transaction: {e}"))?;
-        let mut confirmed = ptx.accepted;
-        match tokio::time::timeout(timeout, self.submit(tx)).await {
-            Err(_) if !ptx.accepted => return Ok(()), // still undecided
-            Ok(Err(e)) if !ptx.accepted => return Err(e),
-            Ok(Ok(Err(rejection))) if !ptx.accepted => {
-                // A rejected resubmission does not mean the original failed: an older federation
-                // may refuse a transaction it already included. Ask for the confirmation first.
-                let included =
-                    tokio::time::timeout(Duration::from_secs(10), self.wallet.client.api().await_transaction(txid_parsed)).await.is_ok();
-                // Why abandoning below cannot hit a transaction the federation later accepts: the
-                // federation's verdict on a transaction is final and the same on every submission,
-                // so a rejection means it was never (and will never be) included. A transaction
-                // that was in fact included is caught by `included` just above, or has spent its
-                // inputs (the `bail!` below, which keeps the record). Only a rejected
-                // transaction with a still-unspent input reaches the abandon.
-                if included {
-                    confirmed = true;
-                } else {
-                    let mut some_unspent = false;
-                    for n in &ptx.inputs {
-                        if !self.is_spent(nonce_from_hex(n)?).await? {
-                            some_unspent = true;
-                        }
-                    }
-                    if some_unspent {
-                        tracing::warn!("transaction {txid} was rejected ({rejection}) and an input is unspent: abandoning");
-                        self.abandon_group(&txid);
-                        self.store.save()?;
-                        rec.abandoned += 1;
-                        return Ok(());
-                    }
-                    // Every input is spent but we cannot show it was by this transaction (the API
-                    // cannot say which one spent a note): do not abandon, keep trying.
-                    bail!("resubmission rejected ({rejection}), inputs are spent but the transaction is not confirmed");
-                }
-            }
-            Ok(Ok(Ok(_))) => {}
-            _ => {} // already confirmed earlier; the resubmission result no longer matters
-        }
         if !confirmed {
-            confirmed = tokio::time::timeout(timeout, self.wallet.client.api().await_transaction(txid_parsed)).await.is_ok();
+            confirmed = tokio::time::timeout(timeout, self.wallet.client.api().await_transaction(txid_parsed))
+                .await
+                .is_ok_and(|id| id == txid_parsed);
         }
         if !confirmed {
             return Ok(());
@@ -1176,8 +1242,10 @@ impl CardWallet {
             }
             self.store.save()?;
         }
-        let received_before = rec.till_received;
         let collected = self.collect_group(&txid, timeout, rec).await?;
+        if collected && ptx.client_ref.is_some() && self.crash_point == Some(CrashPoint::AfterCollection) {
+            bail!("simulated interruption after collecting merchant outputs");
+        }
         // The card's side is done once its change notes are live, whether or not this till's own
         // notes are collected yet: ops must not keep the card's charge open for the merchant's.
         self.ops_accepted(&txid);
@@ -1188,14 +1256,26 @@ impl CardWallet {
             // A record that carries a client_ref is never removed unless its sale is recorded:
             // either the hook succeeded, or (no hook, e.g. the CLI without a ledger) a tombstone
             // is written in the same save that removes the record.
-            if let Some(sale) = PromotedSale::from_ptx(&ptx, rec.till_received.saturating_sub(received_before), false, self.card_short_id())
-            {
+            if let Some(sale) = PromotedSale::from_ptx(
+                &ptx,
+                self.store
+                    .state
+                    .pending_txs
+                    .iter()
+                    .find(|p| p.txid == txid)
+                    .and_then(|p| p.received_msat)
+                    .or_else(|| ptx.price_msat.checked_add(ptx.overpay_msat))
+                    .context("merchant receipt exceeds amount range")?,
+                false,
+                self.card_short_id(),
+            ) {
                 match &self.on_promote {
                     Some(hook) => hook(&sale).context("recording the sale")?,
                     None => self.store.state.tombstones.push(Tombstone {
                         client_ref: sale.client_ref,
                         txid: sale.txid,
                         price_msat: sale.price_msat,
+                        received_msat: Some(sale.received_msat),
                         accepted: true,
                         ts_unix_ms: sale.ts_unix_ms,
                         overpay_msat: sale.overpaid_msat,
@@ -1273,14 +1353,14 @@ impl CardWallet {
             .state
             .tombstones
             .iter()
-            .map(|t| {
+            .filter_map(|t| {
                 let sale = PromotedSale {
                     client_ref: t.client_ref.clone(),
                     txid: t.txid.clone(),
                     ts_unix_ms: t.ts_unix_ms,
                     price_msat: t.price_msat,
-                    // Not kept; the price is the best statement of what was received.
-                    received_msat: t.price_msat,
+                    // The planner records the merchant output face as the price plus any overpayment.
+                    received_msat: t.received_msat.or_else(|| t.price_msat.checked_add(t.overpay_msat))?,
                     overpaid_msat: t.overpay_msat,
                     fees_msat: t.fees_msat,
                     inputs: t.spent.clone(),
@@ -1288,7 +1368,7 @@ impl CardWallet {
                     collection_pending: false,
                     short_id: card.clone(),
                 };
-                (sale, t.clone())
+                Some((sale, t.clone()))
             })
             .collect()
     }
@@ -1446,14 +1526,14 @@ impl CardWallet {
             if approval.is_some() {
                 return Err(SpendFault::Undecided(format!("registration of quoted transaction {group} awaits reconciliation")).into());
             }
-            self.abandon_group(&group);
+            self.abandon_group(&group, None).await?;
             self.store.save()?;
             return Err(e);
         }
         if approval.is_none()
             && let Err(e) = self.verify_pin_session()
         {
-            self.abandon_group(&group);
+            self.abandon_group(&group, None).await?;
             self.store.save()?;
             return Err(e);
         }
@@ -1524,7 +1604,7 @@ impl CardWallet {
             if strict {
                 return Err(SpendFault::Undecided(format!("quoted transaction {group} awaits the same card")).into());
             }
-            self.abandon_group(&group);
+            self.abandon_group(&group, None).await?;
             self.store.save()?;
             return Err(e);
         }
@@ -1566,7 +1646,7 @@ impl CardWallet {
                     ))
                     .into());
                 }
-                self.abandon_group(&group);
+                self.abandon_group(&group, None).await?;
                 self.store.save()?;
                 return Err(e.context("the charge was not sent"));
             }
@@ -1583,41 +1663,55 @@ impl CardWallet {
             p.submitted = true;
         }
         self.store.save()?;
-        match self.submit(tx).await {
+        let included = match self.submit(tx.clone()).await {
             Ok(Ok(accepted)) => {
                 ensure!(accepted == txid, "federation returned a different txid");
-                // `accepted` is set only once the federation's own confirmation arrives; until
-                // then recovery keeps resubmitting the stored bytes.
-                if matches!(tokio::time::timeout(Duration::from_secs(30), self.wallet.client.api().await_transaction(txid)).await, Ok(confirmed) if confirmed == txid)
-                {
-                    if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == group) {
-                        p.accepted = true;
-                    }
+                tokio::time::timeout(Duration::from_secs(30), self.wallet.client.api().await_transaction(txid))
+                    .await
+                    .is_ok_and(|confirmed| confirmed == txid)
+            }
+            Ok(Err(e)) => match self.included_after_rejection(&tx, &input_nonces).await {
+                Ok(true) => true,
+                Ok(false) => {
+                    self.abandon_group(&group, Some(&signed_hex)).await?;
                     self.store.save()?;
-                } else if strict {
-                    return Err(SpendFault::Undecided(format!("quoted transaction {group} awaits federation confirmation")).into());
+                    return Err(SpendFault::Declined(format!("federation rejected the spend: {e}")).into());
                 }
-                if self.crash_point == Some(CrashPoint::AfterSubmit) {
-                    bail!("simulated crash after submit");
-                }
-                self.confirm_inputs_spent(txid, &input_nonces, Duration::from_secs(30)).await.ok();
-                Ok(txid)
-            }
-            Ok(Err(e)) => {
-                // Definitely rejected: the outputs never existed.
-                self.abandon_group(&group);
-                self.store.save()?;
-                Err(SpendFault::Declined(format!("federation rejected the spend: {e}")).into())
-            }
-            // Undecided: the records stay, recovery resubmits the stored bytes.
+                Err(reason) => return Err(SpendFault::Undecided(format!("waiting for charge {group}: {reason:#}")).into()),
+            },
             Err(e) => {
-                Err(SpendFault::Undecided(format!("transaction {group} is undecided and will be retried by the next command: {e:#}"))
-                    .into())
+                return Err(SpendFault::Undecided(format!(
+                    "transaction {group} is undecided and will be retried by the next command: {e:#}"
+                ))
+                .into());
             }
+        };
+        if strict && !included {
+            return Err(SpendFault::Undecided(format!("quoted transaction {group} awaits federation confirmation")).into());
         }
+        if included {
+            if let Some(p) = self.store.state.pending_txs.iter_mut().find(|p| p.txid == group) {
+                p.accepted = true;
+            }
+            self.store.save()?;
+        }
+        if self.crash_point == Some(CrashPoint::AfterSubmit) {
+            bail!("simulated crash after submit");
+        }
+        self.confirm_inputs_spent(txid, &input_nonces, Duration::from_secs(30)).await.ok();
+        Ok(txid)
     }
 
-    fn build_outs(&self, amounts: &[u64], owner: impl FnMut(usize) -> Result<OwnerKind>) -> Result<Vec<PlannedOut>> {
+    /// A cached slot determines the blinded output's recipient. Check the actual destination
+    /// again before constructing or journalling that output.
+    fn output_key(&mut self, slot: u8) -> Result<XOnlyPublicKey> {
+        let expected = xonly(self.store.state.slot_pubkey(slot).context("slot without cached key")?)?;
+        let actual = on_card(|| self.card.get_pub(slot))?;
+        ensure!(actual == expected, "card slot {slot} differs from its registered output key");
+        Ok(actual)
+    }
+
+    fn build_outs(&mut self, amounts: &[u64], owner: impl FnMut(usize) -> Result<OwnerKind>) -> Result<Vec<PlannedOut>> {
         let mut owner = owner;
         amounts
             .iter()
@@ -1626,7 +1720,7 @@ impl CardWallet {
                 let key = BlindingKey::random();
                 Ok(match owner(i)? {
                     OwnerKind::Card(slot) => {
-                        let pk = xonly(self.store.state.slot_pubkey(slot).context("slot without cached key")?)?;
+                        let pk = self.output_key(slot)?;
                         let nonce = nonce_for(pk);
                         PlannedOut {
                             amount: *a,
@@ -2195,6 +2289,14 @@ impl CardWallet {
             .filter(|n| n.status == NoteStatus::Live)
             .filter_map(CardNote::of)
             .collect();
+        if notes.iter().any(|n| n.reg_sig.is_some()) {
+            let slots: Vec<_> = notes.iter().map(|n| (n.slot, n.key.to_string(), n.amount_msat)).collect();
+            let operation = serde_json::to_vec(&("sync-notes", slots)).expect("serializable slot details");
+            if let Err(e) = self.verify_operation(&operation) {
+                tracing::warn!("keeping the notes for their certified card: {e:#}");
+                return 0;
+            }
+        }
         match write_notes(self.card.as_mut(), &notes) {
             Ok(w) => {
                 if !w.refused.is_empty() {

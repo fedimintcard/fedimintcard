@@ -19,6 +19,7 @@
 import {
   BadRequest,
   Conflict,
+  Forbidden,
   isCount,
   isHex,
   isPinPolicy,
@@ -26,7 +27,7 @@ import {
   isShortId,
   NotFound,
 } from './http';
-import {isChip, linkChip} from './managerKeys';
+import {checkChipOwner, isChip, linkChip} from './managerKeys';
 import {adoptPendingAttestation, type CheckedNote} from './offline';
 import {cardFederation, checkNotes, putMintKeys} from './mint';
 
@@ -73,7 +74,7 @@ export interface RegistryBatch {
   readonly batch_id: number;
   readonly federation_id: string;
   readonly count: number;
-  readonly pin_policy: 'batch' | 'perCard';
+  readonly pin_policy: 'batch' | 'perCard' | 'holder';
   readonly load_sha256: string;
   readonly created_at: number;
 }
@@ -93,7 +94,7 @@ export function createBatch(
     throw new BadRequest('count must be a positive integer');
   }
   if (!isPinPolicy(r.pin_policy)) {
-    throw new BadRequest("pin_policy must be 'batch' or 'perCard'");
+    throw new BadRequest("pin_policy must be 'batch', 'perCard' or 'holder'");
   }
   if (!isHex(r.load_sha256, 32)) {
     throw new BadRequest('load_sha256 must be 64 lower-case hex characters');
@@ -132,7 +133,7 @@ export function listBatches(sql: Sql, operatorId: number): RegistryBatch[] {
       batch_id: Number(r.batch_id),
       federation_id: String(r.federation_id),
       count: Number(r.count),
-      pin_policy: String(r.pin_policy) as 'batch' | 'perCard',
+      pin_policy: String(r.pin_policy) as 'batch' | 'perCard' | 'holder',
       load_sha256: String(r.load_sha256),
       created_at: Number(r.created_at),
     }));
@@ -166,7 +167,7 @@ export interface CardBody {
   readonly installed_at: number;
   readonly load_sha256: string;
   readonly pin_set: boolean;
-  readonly pin_policy: 'batch' | 'perCard';
+  readonly pin_policy: 'batch' | 'perCard' | 'holder';
   readonly notes_issued: number;
   /** The slot keys as provisioned, 8 or 32; empty for a row from before O2. */
   readonly slot_pubkeys: readonly string[];
@@ -220,8 +221,11 @@ export function parseCard(r: Record<string, unknown>): CardBody {
   if (typeof r.pin_set !== 'boolean') {
     throw new BadRequest('pin_set must be a boolean');
   }
+  if (r.pin_policy === 'holder' && (r.pin_set !== false || r.notes_issued !== 0)) {
+    throw new BadRequest('holder-PIN cards must be issued empty and unclaimed');
+  }
   if (!isPinPolicy(r.pin_policy)) {
-    throw new BadRequest("pin_policy must be 'batch' or 'perCard'");
+    throw new BadRequest("pin_policy must be 'batch', 'perCard' or 'holder'");
   }
   if (!isCount(r.notes_issued)) {
     throw new BadRequest('notes_issued must be a non-negative integer');
@@ -291,7 +295,7 @@ export function storedCard(sql: Sql, shortId: string): StoredCard | null {
     installed_at: Number(row.installed_at),
     load_sha256: String(row.load_sha256),
     pin_set: Number(row.pin_set) === 1,
-    pin_policy: String(row.pin_policy) as 'batch' | 'perCard',
+    pin_policy: String(row.pin_policy) as 'batch' | 'perCard' | 'holder',
     notes_issued: Number(row.notes_issued),
     slot_pubkeys: slots,
     slot_count: Number(row.slot_count),
@@ -309,7 +313,7 @@ export function sameCard(a: CardBody, b: CardBody): boolean {
     a.batch_id === b.batch_id &&
     a.installed_at === b.installed_at &&
     a.load_sha256 === b.load_sha256 &&
-    a.pin_set === b.pin_set &&
+    (a.pin_policy === 'holder' || a.pin_set === b.pin_set) &&
     a.pin_policy === b.pin_policy &&
     a.notes_issued === b.notes_issued &&
     a.slot_count === b.slot_count &&
@@ -342,6 +346,10 @@ export function postCard(
   if (owner !== operatorId) {
     throw new NotFound(`no batch ${card.batch_id} for this operator`);
   }
+  const batch = sql.exec('SELECT pin_policy FROM batches WHERE batch_id = ?', card.batch_id).one();
+  if ((batch.pin_policy === 'holder') !== (card.pin_policy === 'holder')) {
+    throw new BadRequest('holder-PIN policy differs from the batch policy');
+  }
   return storage.transactionSync(() => {
     alongside?.(card);
     return insertCard(sql, operatorId, card, now);
@@ -361,6 +369,14 @@ export function insertCard(sql: Sql, operatorId: number, card: CardBody, now: nu
       return existing;
     }
     throw new Conflict(`card ${card.short_id} is already stored with different contents`);
+  }
+  if (card.chip !== null) {
+    checkChipOwner(sql, card.chip, operatorId);
+    // A supported resume closes the previous row in this same transaction.
+    // Direct registration must not silently replace an active identity.
+    if (sql.exec(
+      'SELECT 1 FROM cards WHERE chip = ? AND reset_at IS NULL AND replaced_by IS NULL LIMIT 1', card.chip,
+    ).toArray().length) throw new Conflict('this chip already has an active issuance; finish or reset that card first');
   }
   sql.exec(
     `INSERT INTO cards
@@ -393,7 +409,7 @@ export function insertCard(sql: Sql, operatorId: number, card: CardBody, now: nu
   if (card.chip !== null) {
     linkChip(sql, card.chip, card.short_id, operatorId);
   }
-  adoptPendingAttestation(sql, operatorId, card.short_id, card.slot_pubkeys[0]);
+  adoptPendingAttestation(sql, operatorId, card.short_id, card.slot_pubkeys[0], now);
   return {...card, received_at: now, reset_at: null, replaced_by: null};
 }
 
@@ -569,6 +585,12 @@ export function heldChange(shortId: string, slot: number, txid: string): Conflic
   );
 }
 
+export function registeredAttestation(sql: Sql, shortId: string): string | null {
+  const row = sql.exec('SELECT attest_cert FROM cards WHERE short_id = ?', shortId).toArray()[0];
+  // The certificate is version, 32-byte slot zero, 33-byte compressed attestation key, signature.
+  return typeof row?.attest_cert === 'string' ? row.attest_cert.slice(66, 132) : null;
+}
+
 export function cardState(sql: Sql, shortId: string, now: number) {
   const slots = sql
     .exec('SELECT slot, pubkey FROM card_slots WHERE short_id = ? ORDER BY slot', shortId)
@@ -621,7 +643,10 @@ export function cardState(sql: Sql, shortId: string, now: number) {
   // Releases (docs/OFFLINE-PROTOCOL.md § 6): a till sends each to the card at its next online
   // tap, where the slot still holds what the refused transaction left (SPENT or CHANGE).
   const releases = sql
-    .exec('SELECT slot, txid, sig FROM releases WHERE short_id = ? ORDER BY slot, txid', shortId)
+    .exec(`SELECT r.slot, r.txid, r.sig FROM releases r WHERE r.short_id = ?
+      AND NOT EXISTS (SELECT 1 FROM card_txs t WHERE t.short_id = r.short_id AND t.txid = r.txid
+        AND t.status = 'rejected' AND t.signed_hex IS NOT NULL)
+      ORDER BY r.slot, r.txid`, shortId)
     .toArray()
     .map(r => ({slot: Number(r.slot), txid: String(r.txid), sig: String(r.sig)}));
   // Strandings (docs/OFFLINE-PROTOCOL.md § 7): slots a till found SPENT or CHANGE for a
@@ -657,9 +682,12 @@ export function cardState(sql: Sql, shortId: string, now: number) {
   });
   const count = slotCount(sql, shortId);
   const fed = cardFederation(sql, shortId);
+  const row = sql.exec('SELECT pin_policy, pin_set, reset_at, replaced_by FROM cards WHERE short_id = ?',shortId).one();
   return {
     short_id: shortId,
+    ...(row.pin_policy === 'holder' && row.reset_at === null && row.replaced_by === null ? {holder_pin_required: !row.pin_set} : {}),
     federation_id: fed?.federation_id,
+    attest_key: registeredAttestation(sql, shortId),
     ...(fed?.mint_version ? {mint_version: fed.mint_version} : {}),
     version: versionOf(sql, shortId),
     slot_count: count,
@@ -736,6 +764,8 @@ export function parseIntent(r: Record<string, unknown>, slots: number) {
   if (new Set(change.map(c => c.slot)).size !== change.length) {
     throw new BadRequest('change names a slot twice');
   }
+  if (new Set(change.map(c => c.nonce)).size !== change.length) throw new BadRequest('change names a nonce twice');
+  if (new Set(change.map(c => c.out_idx)).size !== change.length) throw new BadRequest('change names an output index twice');
   if (load && change.length === 0) {
     throw new BadRequest('a load (no inputs) needs at least one note');
   }
@@ -781,6 +811,10 @@ export function recordIntent(
       }
       throw new Conflict(`transaction ${intent.txid} is already recorded differently`);
     }
+    if (sql.exec('SELECT 1 FROM releases WHERE short_id=? AND txid=? LIMIT 1', shortId, intent.txid).toArray().length) {
+      throw new Conflict('this transaction already has a card slot release');
+    }
+    const heldInputs = new Set(openStrandings(sql, shortId).filter(s => s.kind === 'spent').map(s => s.slot));
     requireVersion(sql, shortId, r.version);
     const open = sql
       .exec("SELECT txid FROM card_txs WHERE short_id = ? AND status = 'open'", shortId)
@@ -790,8 +824,9 @@ export function recordIntent(
     }
     for (const nonce of intent.body.inputs) {
       const note = sql
-        .exec('SELECT status FROM notes WHERE short_id = ? AND nonce = ?', shortId, nonce)
-        .toArray()[0] as {status: string} | undefined;
+        .exec('SELECT status, slot FROM notes WHERE short_id = ? AND nonce = ?', shortId, nonce)
+        .toArray()[0] as {status: string; slot: number} | undefined;
+      if (note && heldInputs.has(note.slot)) throw new Conflict('input is held for settlement');
       if (!note || note.status !== 'live') {
         throw new Conflict(`input ${nonce} is not a live note of card ${shortId}`);
       }
@@ -876,6 +911,22 @@ export function recordIntent(
   });
 }
 
+function slotKey(sql: Sql, shortId: string, slot: number): string | null {
+  const key = sql.exec('SELECT pubkey FROM card_slots WHERE short_id = ? AND slot = ?', shortId, slot).toArray()[0]?.pubkey;
+  return typeof key === 'string' ? key : null;
+}
+
+function rejectedSlotKeys(sql: Sql, shortId: string, body: {inputs: string[]; change: ChangeOut[]}, historical: boolean) {
+  const notes = body.inputs.flatMap(nonce => sql.exec('SELECT slot FROM notes WHERE short_id = ? AND nonce = ?', shortId, nonce)
+    .toArray().map(row => ({slot: Number(row.slot), nonce})));
+  const keys = new Map<number, string>();
+  for (const {slot, nonce} of [...notes, ...body.change]) {
+    const pubkey = slotKey(sql, shortId, slot);
+    if (pubkey && (!historical || nonce === '02' + pubkey)) keys.set(slot, pubkey);
+  }
+  return [...keys].sort(([a], [b]) => a - b).map(([slot, pubkey]) => ({slot, pubkey}));
+}
+
 /**
  * What the federation decided. Accepted: the inputs are spent and each change
  * note becomes live with its unblinded signature. Rejected: the change notes
@@ -912,6 +963,13 @@ export function recordOutcome(
   if (typeof r.accepted !== 'boolean') {
     throw new BadRequest('accepted must be a boolean');
   }
+  const observed = r.observed_signed_hex ?? null;
+  if (!r.accepted && observed !== null && (
+    typeof observed !== 'string' || observed.length === 0 || observed.length > MAX_TX_HEX ||
+    observed.length % 2 !== 0 || !/^[0-9a-f]+$/.test(observed)
+  )) {
+    throw new BadRequest('observed_signed_hex must contain signed transaction bytes');
+  }
   const signatures = new Map<string, string>();
   if (r.accepted) {
     if (!Array.isArray(r.change)) {
@@ -922,27 +980,48 @@ export function recordOutcome(
       if (typeof o !== 'object' || o === null || !isHex(o.nonce, 33) || !isHex(o.signature, 48)) {
         throw new BadRequest('each change note needs nonce (33 bytes) and signature (48 bytes), hex');
       }
+      if (signatures.has(o.nonce)) throw new BadRequest('change names a nonce twice');
       signatures.set(o.nonce, o.signature);
     }
   }
-  const outcome = JSON.stringify({accepted: r.accepted, change: [...signatures].sort()});
+  const outcome: {
+    accepted: boolean;
+    change: [string, string][];
+    release_keys?: {slot: number; pubkey: string}[];
+  } = {accepted: r.accepted, change: [...signatures].sort()};
   const sql = storage.sql;
   return storage.transactionSync(() => {
     const tx = sql
-      .exec('SELECT short_id, body, status, outcome FROM card_txs WHERE txid = ?', r.txid)
-      .toArray()[0] as {short_id: string; body: string; status: string; outcome: string | null} | undefined;
+      .exec('SELECT short_id, body, status, outcome, signed_hex FROM card_txs WHERE txid = ?', r.txid)
+      .toArray()[0] as {short_id: string; body: string; status: string; outcome: string | null; signed_hex: string | null} | undefined;
     if (!tx || tx.short_id !== shortId) {
       throw new NotFound(`no charge ${String(r.txid)} on card ${shortId}`);
+    }
+    const body = JSON.parse(tx.body) as {inputs: string[]; change: ChangeOut[]};
+    if (!r.accepted && tx.signed_hex !== observed) {
+      throw new Conflict('read the current charge and reconcile its submitted transaction');
+    }
+    // A signed charge can reach consensus after the reporting till loses its response.
+    // Matching bytes identify it but do not prove a final rejection. This also prevents
+    // a replay from completing a partial release written by a previous registry.
+    if (!r.accepted && body.inputs.length && tx.signed_hex !== null && tx.status !== 'accepted') {
+      throw new Conflict('signed payment awaits independent settlement; keep its inputs and change held');
     }
     if (tx.status !== 'open') {
       if (repeatMatches(tx.outcome, r.accepted as boolean, signatures)) {
         // Only the notes the repeat sent, all of them this charge's change.
         const sign = r.accepted ? unsignedLive(sql, shortId, [...signatures.keys()]) : [];
-        return {version: versionOf(sql, shortId), replayed: true, release: null, sign};
+        const recorded = JSON.parse(tx.outcome!) as {releases_complete?: boolean; release_keys?: {slot: number; pubkey: string}[]};
+        let release = null;
+        if (!r.accepted && body.inputs.length && !recorded.releases_complete) {
+          const keys = recorded.release_keys ?? rejectedSlotKeys(sql, shortId, body, true);
+          const slots = keys.filter(k => slotKey(sql, shortId, k.slot) === k.pubkey).map(k => k.slot);
+          release = {txid: String(r.txid), slots};
+        }
+        return {version: versionOf(sql, shortId), replayed: true, release, sign};
       }
       throw new Conflict(`charge ${String(r.txid)} is already resolved differently`);
     }
-    const body = JSON.parse(tx.body) as {inputs: string[]; change: ChangeOut[]};
     let release: {txid: string; slots: number[]} | null = null;
     let sign: CheckedNote[] = [];
     if (r.accepted) {
@@ -994,25 +1073,28 @@ export function recordOutcome(
         );
       }
       if (body.inputs.length > 0) {
-        const inputSlots = body.inputs.flatMap(n =>
-          sql
-            .exec('SELECT slot FROM notes WHERE short_id = ? AND nonce = ?', shortId, n)
-            .toArray()
-            .map(row => Number(row.slot)),
-        );
-        const slots = [...new Set([...inputSlots, ...body.change.map(c => c.slot)])].sort((a, b) => a - b);
-        release = {txid: String(r.txid), slots};
+        const keys = rejectedSlotKeys(sql, shortId, body, false);
+        outcome.release_keys = keys;
+        release = {txid: String(r.txid), slots: keys.map(k => k.slot)};
       }
     }
     sql.exec(
       'UPDATE card_txs SET status = ?, outcome = ?, resolved_at = ? WHERE txid = ?',
       r.accepted ? 'accepted' : 'rejected',
-      outcome,
+      JSON.stringify(outcome),
       now,
       r.txid,
     );
     return {version: bump(sql, shortId), replayed: false, release, sign};
   });
+}
+
+/** Older till clients ask for a rejection receipt before dropping a local signed claim.
+ * Prior registry acknowledgments do not establish a final rejection at the federation.
+ */
+export function rejectionStatus(shortId: string, txid: unknown) {
+  if (!isHex(txid, 32)) throw new BadRequest('txid must be 32 bytes, hex');
+  return {short_id: shortId, txid, observed_signed_hex: null};
 }
 
 /**
@@ -1147,7 +1229,7 @@ export function putFederationName(
     );
   }
   if (r.tbs_pks !== undefined) {
-    putMintKeys(sql, operatorId, r.federation_id, r.tbs_pks, now, version);
+    putMintKeys(sql, operatorId, r.federation_id, r.tbs_pks, now, version, false);
   }
 }
 
@@ -1178,6 +1260,7 @@ export function renewSlot(
   shortId: string,
   slot: number,
   r: Record<string, unknown>,
+  mayWrite: boolean,
 ): {version: number} {
   const slots = slotCount(storage.sql, shortId);
   if (!Number.isSafeInteger(slot) || slot < 0 || slot >= slots) {
@@ -1191,18 +1274,26 @@ export function renewSlot(
   if (!isHex(r.old_pubkey, 32) || !isHex(r.pubkey, 32)) {
     throw new BadRequest('old_pubkey and pubkey must be x-only keys, 64 lower-case hex');
   }
+  const newKey = r.pubkey;
   const sql = storage.sql;
   return storage.transactionSync(() => {
-    requireVersion(sql, shortId, r.version);
     const row = sql
       .exec('SELECT pubkey FROM card_slots WHERE short_id = ? AND slot = ?', shortId, slot)
       .toArray()[0] as {pubkey: string} | undefined;
     if (!row) {
       throw new NotFound(`card ${shortId} has no key in slot ${slot} on record; a first key is POST /slots/${slot}/key`);
     }
+    if (row.pubkey === newKey) return {version: versionOf(sql, shortId)};
+    if (!mayWrite) throw new Forbidden('this till has no slot-key writer grant');
+    requireVersion(sql, shortId, r.version);
     if (row.pubkey !== r.old_pubkey) {
       throw new Conflict(`slot ${slot} of card ${shortId} does not hold that key`);
     }
+    if (sql.exec('SELECT 1 FROM card_slots WHERE short_id = ? AND pubkey = ? AND slot != ?', shortId, newKey, slot).toArray().length) {
+      throw new Conflict('that key is already on another slot of this card');
+    }
+    if (sql.exec('SELECT 1 FROM notes WHERE short_id = ? AND nonce = ?', shortId, '02' + newKey).toArray().length &&
+        !notesFitKey(sql, shortId, slot, newKey)) throw new Conflict('the proposed slot key already has note history');
     const held = sql
       .exec(
         "SELECT nonce FROM notes WHERE short_id = ? AND slot = ? AND status IN ('live', 'pending')",
@@ -1210,12 +1301,12 @@ export function renewSlot(
         slot,
       )
       .toArray();
-    if (held.length > 0 && !notesFitKey(sql, shortId, slot, String(r.pubkey))) {
+    if (held.length > 0 && !notesFitKey(sql, shortId, slot, newKey)) {
       throw new Conflict(`slot ${slot} of card ${shortId} still backs a note`);
     }
     sql.exec(
       'UPDATE card_slots SET pubkey = ? WHERE short_id = ? AND slot = ?',
-      r.pubkey,
+      newKey,
       shortId,
       slot,
     );
@@ -1299,6 +1390,7 @@ export function addSlotKeys(
   storage: DurableObjectStorage,
   shortId: string,
   keys: readonly {slot: number; pubkey: string}[],
+  mayWrite: boolean,
 ): {version: number; added: number[]; replayed: boolean; unkeyed_slots: number[]} {
   const sql = storage.sql;
   const count = slotCount(sql, shortId);
@@ -1324,6 +1416,7 @@ export function addSlotKeys(
         }
         continue;
       }
+      if (!mayWrite) throw new Forbidden('this till has no slot-key writer grant');
       if (onCard.has(k.pubkey)) {
         throw new Conflict(`that key is already on another slot of card ${shortId}`);
       }
