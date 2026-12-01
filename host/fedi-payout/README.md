@@ -1,6 +1,6 @@
 # Fedi payout companion
 
-This private 4.1 component delivers a till’s eCash export to a merchant’s Fedi wallet through an encrypted direct chat. Run one companion for each recipient, alongside the till on a trusted machine. The recipient must have joined the source federation. An independent encrypted acknowledgement from the recipient’s app records the mint reissue.
+This Card 4.1 component delivers a till’s eCash export to a merchant’s Fedi wallet through an encrypted direct chat. Run one companion for each recipient, alongside the till on a trusted machine. The recipient must have joined the source federation. An independent encrypted acknowledgement from the recipient’s app records the mint reissue.
 
 ## Pair the recipient
 

@@ -29,7 +29,7 @@ hand.
 - **The holder's PIN** when the till is on a registry (`pin_required` otherwise). The app sends it
   in the body; the till never logs, stores or echoes it.
 
-## Payment credentials in the private 4.1 candidate
+## Payment credentials in Card 4.1
 
 Before creating a payment, generate 32 random bytes with the platform cryptographic random generator.
 Store them in the platform secret store alongside the payment’s unique `client_ref` before the first

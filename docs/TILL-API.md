@@ -569,7 +569,7 @@ wallet can pay with; `POST /v1/pay` answers it too when no gateway can pay the i
 
 ### POST /v1/pay
 
-**Private 4.1 candidate.** Include a per-payment `X-Payment-Key` on creation, replay, scoped
+**Card 4.1.** Include a per-payment `X-Payment-Key` on creation, replay, scoped
 status reads and refund. Generate 32 random bytes and hex-encode them. Save the key with the
 payment before sending the first request. The existing bearer, card link and client reference
 still apply. See [payment credentials and legacy refunds](PAY.md#payment-credentials-in-the-private-41-candidate).

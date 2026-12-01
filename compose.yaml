@@ -1,6 +1,6 @@
 services:
   till:
-    image: ${TILL_IMAGE:-ghcr.io/fedimintcard/till:0.1.0}
+    image: ${TILL_IMAGE:-ghcr.io/fedimintcard/till:0.2.0}
     restart: unless-stopped
     stop_grace_period: 60s
     environment:
