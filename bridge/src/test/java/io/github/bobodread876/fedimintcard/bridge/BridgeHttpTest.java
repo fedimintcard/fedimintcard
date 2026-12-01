@@ -58,7 +58,7 @@ class BridgeHttpTest {
 
     @Test
     void selectGenKeySetPinVerifySignVerifiesOverHttp() throws Exception {
-        assertEquals("04009000", apdu("00a4040008f0464d4341524401")); // applet 4.0
+        assertEquals("04019000", apdu("00a4040008f0464d4341524401")); // applet 4.1
         String gen = apdu("b0100000");
         assertEquals(68, gen.length());
         assertTrue(gen.endsWith("9000"));
@@ -89,7 +89,7 @@ class BridgeHttpTest {
             }
         });
         assertEquals(0x9000, sealer.send(0xB0, 0x41, 0, 0, "1234".getBytes()).getSW(), "sealed SET_PIN");
-        assertEquals("04009000", apdu("00a4040008f0464d4341524401")); // a new selection: the PIN is not given
+        assertEquals("04019000", apdu("00a4040008f0464d4341524401")); // a new selection: the PIN is not given
         sealer.forget();
         assertEquals("6a94", apdu(sign));
         assertEquals(0x9000, sealer.send(0xB0, 0x40, 0, 0, "1234".getBytes()).getSW(), "sealed VERIFY_PIN");
