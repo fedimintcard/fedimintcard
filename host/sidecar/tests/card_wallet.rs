@@ -706,14 +706,13 @@ fn store_tx(f: &mut Fx, tx: &Transaction) -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rejected_resubmission_does_not_abandon_a_confirmed_original() -> anyhow::Result<()> {
+async fn damaged_replay_recovers_a_confirmed_original_once() -> anyhow::Result<()> {
     let mut f = fx(true, Amount::from_sats(10_000)).await?;
     topup(&mut f.cw, &[1 << 20]).await?;
     f.cw.crash_point = Some(CrashPoint::AfterSubmit);
     assert!(f.cw.spend(100_000).await.is_err());
-    // The stored bytes now describe a different transaction (new txid, same input): resubmitting
-    // them is rejected, as an older federation might reject a duplicate. The recorded txid is
-    // the one the federation did accept, and that confirmation wins.
+    // The replay copy describes a different transaction. The recorded ID still identifies
+    // the original payment that the federation accepted.
     let mut tx = stored_tx(&f)?;
     tx.nonce = [7; 8];
     store_tx(&mut f, &tx)?;
@@ -724,7 +723,38 @@ async fn rejected_resubmission_does_not_abandon_a_confirmed_original() -> anyhow
     assert_eq!(b.recovered.abandoned, 0);
     assert!(b.unresolved.is_empty(), "{:?}", b.recovered.errors);
     assert!(b.recovered.notes_live >= 1 && b.recovered.till_received >= 100_000);
+    let credit = f.cw.wallet.balance_msat().await?;
+    restart(&mut f)?;
+    let again = f.cw.balance().await?;
+    assert!(again.unresolved.is_empty());
+    assert_eq!(again.recovered.till_received, 0);
+    assert_eq!(f.cw.wallet.balance_msat().await?, credit);
     drop(f.fed);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_replay_keeps_an_unconfirmed_original_pending() -> anyhow::Result<()> {
+    let mut f = fx(true, Amount::from_sats(10_000)).await?;
+    topup(&mut f.cw, &[1 << 20]).await?;
+    f.cw.crash_point = Some(CrashPoint::BeforeSubmit);
+    assert!(f.cw.spend(100_000).await.is_err());
+    let mut tx = stored_tx(&f)?;
+    tx.nonce = [7; 8];
+    store_tx(&mut f, &tx)?;
+    f.cw.store.state.pending_txs[0].submitted = true;
+    f.cw.store.save()?;
+    restart(&mut f)?;
+    let original = f.cw.store.state.pending_txs[0].txid.clone();
+    let balance = f.cw.wallet.balance_msat().await?;
+    let recovered = f.cw.resolve_pending(Duration::from_millis(100)).await?;
+    assert_eq!(recovered.abandoned, 0);
+    assert_eq!(recovered.till_received, 0);
+    assert_eq!(f.cw.store.state.pending_txs.len(), 1);
+    let pending = &f.cw.store.state.pending_txs[0];
+    assert_eq!(pending.txid, original);
+    assert!(!pending.accepted);
+    assert_eq!(f.cw.wallet.balance_msat().await?, balance);
     Ok(())
 }
 

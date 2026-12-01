@@ -1176,11 +1176,19 @@ impl CardWallet {
             return Ok(());
         }
         let mut confirmed = ptx.accepted;
-        if !confirmed {
-            let hex_tx = ptx.tx_hex.as_deref().context("submitted transaction without stored bytes")?;
-            let tx = Transaction::consensus_decode_hex(hex_tx, self.wallet.client.decoders())
-                .map_err(|e| anyhow!("decoding the stored transaction: {e}"))?;
-            ensure!(tx.tx_hash() == txid_parsed, "stored charge bytes do not match its transaction ID");
+        // Only replay bytes that belong to the journaled payment. If the replay copy is
+        // missing or damaged, the original ID can still be confirmed by the federation below.
+        let replay = match (confirmed, ptx.tx_hex.as_deref()) {
+            (false, Some(bytes)) => match Transaction::consensus_decode_hex(bytes, self.wallet.client.decoders()) {
+                Ok(tx) if tx.tx_hash() == txid_parsed => Some((bytes, tx)),
+                _ => {
+                    tracing::warn!("cannot replay stored transaction for charge {txid}; checking original ID");
+                    None
+                }
+            },
+            _ => None,
+        };
+        if let Some((hex_tx, tx)) = replay {
             if ptx.ops_unconfirmed && self.ops.is_none() {
                 return Ok(());
             }
