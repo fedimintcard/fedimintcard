@@ -1,7 +1,7 @@
 {
   "name": "fedimint-provisioner",
   "version": "1.2.0",
-  "provisionerBuild": 20,
+  "provisionerBuild": 21,
   "private": true,
   "scripts": {
     "android": "react-native run-android",
