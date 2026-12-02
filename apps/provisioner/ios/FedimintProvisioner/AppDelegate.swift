@@ -5,7 +5,11 @@ import ReactAppDependencyProvider
 
 @main
 class AppDelegate: RCTAppDelegate {
+  private(set) var launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+
   override func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey : Any]? = nil) -> Bool {
+    automaticallyLoadReactNativeWindow = false
+    self.launchOptions = launchOptions
     self.moduleName = "FedimintProvisioner"
     self.dependencyProvider = RCTAppDependencyProvider()
 
@@ -31,5 +35,26 @@ class AppDelegate: RCTAppDelegate {
 #else
     Bundle.main.url(forResource: "main", withExtension: "jsbundle")
 #endif
+  }
+}
+
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+  var window: UIWindow?
+
+  func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+    guard let windowScene = scene as? UIWindowScene,
+          let app = UIApplication.shared.delegate as? AppDelegate else { return }
+
+    let window = UIWindow(windowScene: windowScene)
+    let controller = UIViewController()
+    controller.view = app.rootViewFactory.view(
+      withModuleName: "FedimintProvisioner",
+      initialProperties: app.initialProps,
+      launchOptions: app.launchOptions
+    )
+    window.rootViewController = controller
+    self.window = window
+    app.window = window
+    window.makeKeyAndVisible()
   }
 }
