@@ -839,6 +839,11 @@ expect "method app-store-connect" is "$(plist_value method "$export_options")" a
 expect "destination upload" is "$(plist_value destination "$export_options")" upload
 expect "team H7UAM79QQP" is "$(plist_value teamID "$export_options")" H7UAM79QQP
 expect "keeps the archive's version and build" is "$(plist_value manageAppVersionAndBuildNumber "$export_options")" false
+expect "Setup selects a distribution profile" is "$(plist_value signingStyle "$export_options")" manual
+expect "Setup uses its store profile" is "$(plist_value org.fedimintcard.provisioner "$export_options")" "Fedimint Card Setup App Store Distribution"
+pos_options=$repo/ios-pos/ExportOptions.plist
+expect "POS selects a distribution profile" is "$(plist_value signingStyle "$pos_options")" manual
+expect "POS uses its store profile" is "$(plist_value org.fedimintcard.pos "$pos_options")" "Fedimint Card POS App Store Distribution"
 
 # --- the version numbers in this checkout ----------------------------------------------------
 #

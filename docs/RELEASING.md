@@ -72,7 +72,7 @@ is gitignored and can come from another commit. It archives with automatic signi
 with `ios-pos/ExportOptions.plist` and uploads the build to App Store Connect itself. The API key
 authenticates both steps: with it, automatic signing fetches the archive's development profile, so
 no Apple ID has to be signed in to Xcode. The archive is signed with the team's Apple Development
-certificate from the login keychain. The script needs Xcode and the Rust targets
+certificate from the login keychain. Store exports use the matching Apple Distribution identity and the app-specific profile named in each export plist. The script needs Xcode and the Rust targets
 `aarch64-apple-ios`, `aarch64-apple-ios-sim` and `x86_64-apple-ios`.
 
 Artifacts:

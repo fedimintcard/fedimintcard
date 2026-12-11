@@ -9,7 +9,12 @@
 	<key>teamID</key>
 	<string>H7UAM79QQP</string>
 	<key>signingStyle</key>
-	<string>automatic</string>
+	<string>manual</string>
+	<key>provisioningProfiles</key>
+	<dict>
+		<key>org.fedimintcard.provisioner</key>
+		<string>Fedimint Card Setup App Store Distribution</string>
+	</dict>
 	<key>uploadSymbols</key>
 	<true/>
 	<key>manageAppVersionAndBuildNumber</key>
